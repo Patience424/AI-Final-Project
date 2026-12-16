@@ -93,6 +93,35 @@ priority with `update_task` when you ask. The week plan keeps earliest
 deadline first (that meets the most deadlines), and uses the score to break
 ties and to order overdue and no-deadline tasks.
 
+## Memory and working hours
+
+Daybook keeps a small, local memory (in the same SQLite database):
+
+- **Preferences** (**⚙ Preferences**, or just tell the assistant, e.g. "I work
+  8:30 to 17:00 on weekdays and can focus for about an hour"): working hours,
+  the days Daybook may plan work on, the longest focus block for one task, and
+  the break after each block (defaults: 09:00–21:00, every day, 90-min blocks,
+  15-min breaks). The week plan uses them directly: nothing is planned outside
+  your hours or on days off (they're shaded "day off"), long tasks are split
+  into focus blocks, and a break is left after each block.
+- **Things to remember**: short notes like "Statistics is my hardest course",
+  added in Preferences or by saying "remember that …" in the chat (and removed
+  with "forget …" or the × button).
+
+Both are added to the assistant's system prompt on every question, so it
+knows them across conversations. The model can only change memory through
+the `update_memory` tool, and Python checks each call: the user's message must
+actually state a preference or ask to remember something, and a remembered
+note must use the user's own words, so the model can't invent memories.
+Values are validated (e.g. the day must end after it starts).
+
+**Conversation history.** The chat survives a page reload (stored in your
+browser; **New chat** clears it). With each question, the last 8 messages are
+sent word for word and up to 16 older ones are condensed into one-line
+summaries in the system prompt, so the model keeps the thread without
+overflowing a small model's context window. The summary is made in Python,
+so it costs no extra model call and can't invent anything.
+
 ## Model choice
 
 `python compare_models.py` runs seven test prompts (reading tasks, overdue,

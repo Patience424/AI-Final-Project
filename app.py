@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 from agent import run_agent
 from scheduler import build_week_plan
+import memory
 import notifications
 import priority
 from planner import (
@@ -59,6 +60,11 @@ def _sync_calendars_if_stale(db_path):
         sync_calendars(db_path)
     except CalendarIntegrationError as error:
         print("Calendar sync before chat failed:", error)
+
+
+def _memory_payload(db_path):
+    return {"profile": memory.get_profile(db_path), "facts": memory.list_facts(db_path),
+            "defaults": memory.DEFAULT_PROFILE}
 
 
 def _tasks_payload(db_path):
@@ -137,6 +143,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             except ValueError:
                 after = 0
             self._send_json({"notifications": notifications.recent_notifications(self.db_path, after)})
+        elif path == "/api/memory":
+            self._send_json(_memory_payload(self.db_path))
         elif path == "/api/plan":
             self._send_json(build_week_plan(self.db_path))
         elif path == "/api/health":
@@ -198,6 +206,12 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "This task is already being estimated."}, 409)
                 else:
                     self._send_json({"task": priority.with_priority(get_task(task_id, self.db_path))}, 202)
+            elif path == "/api/memory/facts":
+                fact = memory.add_fact(data.get("text"), "user", self.db_path)
+                self._send_json({"fact": fact, **_memory_payload(self.db_path)}, 201)
+            elif path == "/api/memory/reset":
+                memory.reset_profile(self.db_path)
+                self._send_json(_memory_payload(self.db_path))
             elif path == "/api/notifications/test":
                 self._send_json(notifications.send_test())
             elif path == "/api/events":
@@ -238,6 +252,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         if not self._local_origin():
+            return
+        if urlparse(self.path).path == "/api/memory":
+            try:
+                memory.update_profile(self._read_json(), self.db_path)
+                self._send_json(_memory_payload(self.db_path))
+            except ValueError as error:
+                self._send_json({"error": str(error)}, 400)
             return
         event_id = self._event_id_from_path()
         if event_id is not None:
@@ -302,6 +323,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
         if not self._local_origin():
             return
         path = urlparse(self.path).path
+        fact_match = re.fullmatch(r"/api/memory/facts/(\d{1,9})", path)
+        if fact_match:
+            if memory.delete_fact(int(fact_match.group(1)), self.db_path):
+                self._send_json(_memory_payload(self.db_path))
+            else:
+                self._send_json({"error": "That memory was already deleted."}, 404)
+            return
         event_id = self._event_id_from_path()
         if event_id is not None:
             if delete_local_event(event_id, self.db_path):

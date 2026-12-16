@@ -199,6 +199,24 @@
     .day-col { position: relative; border-left: 1px solid #f0efe9;
       background-image: repeating-linear-gradient(to bottom, #f0efe9 0, #f0efe9 1px, transparent 1px, transparent var(--hour)); }
     .day-col.today { background-color: #fbfbf6; }
+    .day-col.day-off { background: repeating-linear-gradient(135deg, rgba(120,120,110,.05) 0 8px, transparent 8px 16px); }
+    .day-head.day-off .day-name::after { content: " · day off"; color: var(--muted); font-weight: 500; }
+    .day-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .day-chips label { display: inline-flex; align-items: center; gap: 5px; padding: 6px 10px; border: 1px solid var(--line);
+      border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; background: white; }
+    .day-chips input { accent-color: var(--green); margin: 0; }
+    .day-chips label:has(input:checked) { background: var(--green-soft); border-color: #cfe0cf; color: var(--green); }
+    .fact-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+    .fact-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: #f7f6f1; font-size: 13px; }
+    .fact-list li span { flex: 1; overflow-wrap: anywhere; }
+    .fact-source { color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .fact-empty { color: var(--muted); font-size: 12px; margin: 8px 0; }
+    .fact-form { display: flex; gap: 8px; }
+    .fact-form input { flex: 1; }
+    .memory-section { padding: 16px 0; border-top: 1px solid var(--line); }
+    .memory-section h3 { margin: 0 0 4px; font-size: 14px; }
+    .assistant-head { position: relative; }
+    .new-chat { position: absolute; top: 18px; right: 18px; }
     .off-hours { position: absolute; left: 0; right: 0; background: rgba(120, 120, 110, .05); pointer-events: none; }
     .block { position: absolute; padding: 3px 5px; border-radius: 6px; overflow: hidden; font-size: 10.5px; line-height: 1.25;
       border-left: 3px solid; box-shadow: 0 1px 2px rgba(0,0,0,.05); cursor: default; }
@@ -314,6 +332,7 @@
             <div id="bell-list" class="bell-list"></div>
           </div>
         </div>
+        <button type="button" class="connect-button" id="open-memory">⚙ Preferences</button>
         <button type="button" class="connect-button" id="open-calendar-settings">Connect calendars</button>
       </div>
     </header>
@@ -342,6 +361,7 @@
       <section class="card assistant" aria-labelledby="assistant-heading">
         <div class="assistant-head">
           <div class="assistant-title"><span class="spark">✳</span><h2 id="assistant-heading">Your planning companion</h2></div>
+          <button type="button" class="ai-button new-chat" id="new-chat" title="Start a new conversation (Daybook keeps your preferences and memories)">New chat</button>
           <p>Ask what’s on your plate. We’ll find a good place to start.</p>
         </div>
         <div id="chat-body" class="chat-body" aria-live="polite">
@@ -471,6 +491,53 @@
       </div>
     </form>
   </dialog>
+  <dialog class="dialog" id="memory-dialog" aria-labelledby="memory-heading">
+    <form class="dialog-content" id="memory-form" novalidate>
+      <div class="dialog-top">
+        <div>
+          <h2 id="memory-heading">Your preferences</h2>
+          <p>Daybook plans your week with these and the assistant reads them every time you ask something. You can also just tell the assistant, e.g. “I work 8:30 to 17:00 on weekdays”.</p>
+        </div>
+        <button type="button" class="dialog-close" id="memory-close" aria-label="Close">×</button>
+      </div>
+      <div class="item-fields">
+        <div class="field-row">
+          <label class="field">Start working at
+            <input id="pref-start" type="time" step="900" required>
+          </label>
+          <label class="field">Stop working at
+            <input id="pref-end" type="time" step="900" required>
+          </label>
+        </div>
+        <div class="field">Days Daybook may plan work on
+          <div class="day-chips" id="pref-days"></div>
+        </div>
+        <div class="field-row">
+          <label class="field">Focus block <span class="field-hint">— longest stretch on one task</span>
+            <select id="pref-focus"></select>
+          </label>
+          <label class="field">Break after each block
+            <select id="pref-break"></select>
+          </label>
+        </div>
+      </div>
+      <div id="memory-error" class="form-error" role="status"></div>
+      <div class="item-actions">
+        <button type="button" class="secondary" id="memory-reset">Reset to defaults</button>
+        <button type="submit" class="primary" id="memory-save">Save preferences</button>
+      </div>
+      <div class="memory-section">
+        <h3>Daybook remembers</h3>
+        <p class="dialog-copy">Short notes the assistant keeps in mind across conversations. Say “remember that …” in the chat, or add one here.</p>
+        <ul class="fact-list" id="fact-list"></ul>
+        <div class="fact-form">
+          <input id="fact-input" type="text" maxlength="200" placeholder="e.g. I focus best in the morning" aria-label="Something for Daybook to remember">
+          <button type="button" class="secondary" id="fact-add">Remember</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="dialog" id="calendar-dialog" aria-labelledby="calendar-dialog-title">
     <div class="dialog-content">
       <div class="dialog-top">
@@ -806,9 +873,9 @@
     }
 
     function renderPlan(plan) {
-      const [startH] = plan.day_start.split(":").map(Number);
-      const [endH] = plan.day_end.split(":").map(Number);
-      let first = startH - 1, last = endH + 1;
+      const clockMinutes = value => { const [h, m] = value.split(":").map(Number); return h * 60 + m; };
+      const startMin = clockMinutes(plan.day_start), endMin = clockMinutes(plan.day_end);
+      let first = Math.floor(startMin / 60) - 1, last = Math.ceil(endMin / 60) + 1;
       for (const day of plan.days) {
         for (const event of day.events) {
           if (event.all_day) continue;
@@ -821,7 +888,7 @@
       last = Math.min(24, last);
       const top = minutes => (minutes - first * 60) / 60 * HOUR_PX;
       planLayout = { first, last };
-      const windowMinutes = (endH - startH) * 60;
+      const windowMinutes = endMin - startMin;
       const todayIso = new Date().toLocaleDateString("en-CA");
 
       weekEl.style.setProperty("--hour", `${HOUR_PX}px`);
@@ -833,7 +900,7 @@
       // Header: day name, load bar, totals, all-day events.
       for (const day of plan.days) {
         const head = document.createElement("div");
-        head.className = "day-head" + (day.date === todayIso ? " today" : "");
+        head.className = "day-head" + (day.date === todayIso ? " today" : "") + (day.work_day === false ? " day-off" : "");
         const date = new Date(day.date + "T12:00");
         const name = document.createElement("div");
         name.className = "day-name";
@@ -884,7 +951,8 @@
 
       for (const day of plan.days) {
         const col = document.createElement("div");
-        col.className = "day-col" + (day.date === todayIso ? " today" : "");
+        col.className = "day-col" + (day.date === todayIso ? " today" : "") + (day.work_day === false ? " day-off" : "");
+        if (day.work_day === false) col.title = "Day off: Daybook doesn't plan tasks here (change this in Preferences). You can still drag a task here.";
         col.style.height = `${height}px`;
         col.dataset.date = day.date;
         col.addEventListener("click", event => {
@@ -893,7 +961,7 @@
           const minute = snapMinutes(planLayout.first * 60 + (event.clientY - rect.top) / HOUR_PX * 60, "floor");
           openNewItem(day.date, minute);
         });
-        for (const [from, to] of [[first * 60, startH * 60], [endH * 60, last * 60]]) {
+        for (const [from, to] of [[first * 60, startMin], [endMin, last * 60]]) {
           if (to <= from) continue;
           const shade = document.createElement("div");
           shade.className = "off-hours";
@@ -1503,7 +1571,34 @@
       } catch (error) { showToast(error.message); }
     });
 
+    // The conversation survives a page reload (kept in this browser only). The
+    // server sends the last 8 messages word for word and condenses older ones.
+    const CHAT_KEY = "daybook-chat";
+    const MAX_SAVED_MESSAGES = 40;
     const chatHistory = [];
+    const welcomeHtml = document.getElementById("chat-body").innerHTML;
+
+    function saveChat() {
+      try { localStorage.setItem(CHAT_KEY, JSON.stringify(chatHistory.slice(-MAX_SAVED_MESSAGES))); } catch {}
+    }
+
+    function restoreChat() {
+      let saved = [];
+      try { saved = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]"); } catch {}
+      if (!Array.isArray(saved)) return;
+      for (const message of saved) {
+        if (!message || !["user", "assistant"].includes(message.role) || typeof message.content !== "string") continue;
+        chatHistory.push({ role: message.role, content: message.content });
+        addMessage(message.content, message.role === "user" ? "user-msg" : "assistant-msg");
+      }
+    }
+
+    document.getElementById("new-chat").addEventListener("click", () => {
+      chatHistory.length = 0;
+      saveChat();
+      document.getElementById("chat-body").innerHTML = welcomeHtml;
+      showToast("New conversation started. Your preferences and memories are kept.");
+    });
 
     // Small models sometimes leak their internal tool markup into the answer.
     function cleanAnswer(text) {
@@ -1525,7 +1620,7 @@
         const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, history: chatHistory.slice(-8) })
+          body: JSON.stringify({ question, history: chatHistory.slice(-30) })
         });
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
@@ -1548,6 +1643,7 @@
             pending.textContent = "Thinking…";
           } else if (event.type === "tasks_changed") {
             refreshTasks().catch(() => {});
+            if (memoryDialog.open) loadMemory().catch(() => {});
           } else if (event.type === "error") {
             failed = true;
             pending.classList.remove("pending");
@@ -1565,7 +1661,10 @@
         }
         if (buffer.trim()) handle(JSON.parse(buffer));
         if (!answer && !failed) throw new Error("The assistant stopped before answering. Please try again.");
-        if (answer) chatHistory.push({ role: "user", content: question }, { role: "assistant", content: cleanAnswer(answer) });
+        if (answer) {
+          chatHistory.push({ role: "user", content: question }, { role: "assistant", content: cleanAnswer(answer) });
+          saveChat();
+        }
       } catch (error) {
         pending.classList.remove("pending");
         pending.textContent = error.message === "Failed to fetch"
@@ -1775,6 +1874,125 @@
     });
     refreshReminders().catch(() => {});
     setInterval(() => refreshReminders().catch(() => {}), 30 * 1000);
+
+    // ---- Preferences & memory ------------------------------------------------
+    const memoryDialog = document.getElementById("memory-dialog");
+    const DAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+    function fillMinutesSelect(select, options, value, zeroLabel) {
+      const values = [...new Set([...options, value])].sort((a, b) => a - b);
+      select.replaceChildren(...values.map(minutes => {
+        const option = document.createElement("option");
+        option.value = minutes;
+        option.textContent = minutes === 0 ? zeroLabel : formatMinutes(minutes);
+        option.selected = minutes === value;
+        return option;
+      }));
+    }
+
+    function renderMemory(data) {
+      const profile = data.profile;
+      document.getElementById("pref-start").value = profile.day_start;
+      document.getElementById("pref-end").value = profile.day_end;
+      const days = document.getElementById("pref-days");
+      days.replaceChildren(...DAY_SHORT.map((name, index) => {
+        const label = document.createElement("label");
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = index;
+        box.checked = profile.work_days.includes(index);
+        label.append(box, name);
+        return label;
+      }));
+      fillMinutesSelect(document.getElementById("pref-focus"), [25, 30, 45, 60, 90, 120, 180, 240], profile.focus_minutes);
+      fillMinutesSelect(document.getElementById("pref-break"), [0, 5, 10, 15, 20, 30, 45, 60], profile.break_minutes, "No break");
+      const list = document.getElementById("fact-list");
+      list.replaceChildren();
+      if (!data.facts.length) {
+        const empty = document.createElement("p");
+        empty.className = "fact-empty";
+        empty.textContent = "Nothing yet.";
+        list.append(empty);
+      }
+      for (const fact of data.facts) {
+        const item = document.createElement("li");
+        const text = document.createElement("span");
+        text.textContent = fact.text;
+        const source = document.createElement("span");
+        source.className = "fact-source";
+        source.textContent = fact.source === "chat" ? "from chat" : "added by you";
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "delete";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `Forget “${fact.text}”`);
+        remove.addEventListener("click", async () => {
+          try {
+            renderMemory(await api(`/api/memory/facts/${fact.id}`, { method: "DELETE" }));
+            showToast("Forgotten.");
+          } catch (error) { document.getElementById("memory-error").textContent = error.message; }
+        });
+        item.append(text, source, remove);
+        list.append(item);
+      }
+    }
+
+    async function loadMemory() {
+      renderMemory(await api("/api/memory"));
+    }
+
+    document.getElementById("open-memory").addEventListener("click", async () => {
+      document.getElementById("memory-error").textContent = "";
+      try {
+        await loadMemory();
+        memoryDialog.showModal();
+      } catch (error) { showToast(error.message); }
+    });
+    document.getElementById("memory-close").addEventListener("click", () => memoryDialog.close());
+    document.getElementById("memory-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const errorBox = document.getElementById("memory-error");
+      errorBox.textContent = "";
+      const workDays = [...document.querySelectorAll("#pref-days input:checked")].map(box => Number(box.value));
+      try {
+        const data = await api("/api/memory", {
+          method: "PATCH",
+          body: JSON.stringify({
+            day_start: document.getElementById("pref-start").value,
+            day_end: document.getElementById("pref-end").value,
+            work_days: workDays,
+            focus_minutes: Number(document.getElementById("pref-focus").value),
+            break_minutes: Number(document.getElementById("pref-break").value),
+          })
+        });
+        renderMemory(data);
+        memoryDialog.close();
+        showToast("Preferences saved. Your week has been re-planned.");
+        await refreshPlan();
+      } catch (error) { errorBox.textContent = error.message; }
+    });
+    document.getElementById("memory-reset").addEventListener("click", async () => {
+      try {
+        renderMemory(await api("/api/memory/reset", { method: "POST", body: "{}" }));
+        showToast("Preferences reset to the defaults.");
+        await refreshPlan();
+      } catch (error) { document.getElementById("memory-error").textContent = error.message; }
+    });
+    async function addFact() {
+      const input = document.getElementById("fact-input");
+      const errorBox = document.getElementById("memory-error");
+      errorBox.textContent = "";
+      try {
+        renderMemory(await api("/api/memory/facts", { method: "POST", body: JSON.stringify({ text: input.value }) }));
+        input.value = "";
+      } catch (error) { errorBox.textContent = error.message; }
+    }
+    document.getElementById("fact-add").addEventListener("click", addFact);
+    document.getElementById("fact-input").addEventListener("keydown", event => {
+      if (event.key === "Enter") { event.preventDefault(); addFact(); }
+    });
+
+    restoreChat();
 
     const today = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(new Date());
     document.getElementById("today-label").textContent = today.toUpperCase();

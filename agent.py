@@ -11,12 +11,14 @@ import json
 import re
 from datetime import datetime, timedelta
 
+import memory
 import planner
 import priority
 from planner import DEFAULT_DB_PATH, MODEL, OLLAMA_URL, OllamaError
 
 MAX_TOOL_ROUNDS = 6
-MAX_HISTORY_MESSAGES = 8
+MAX_HISTORY_MESSAGES = 8      # recent messages sent word for word
+MAX_SUMMARY_MESSAGES = 16     # older messages, condensed into a short summary
 REQUEST_TIMEOUT = 300
 
 
@@ -133,6 +135,37 @@ TOOLS = [
         ["task_id", "task_title"],
     ),
     _tool(
+        "update_memory",
+        "Save the user's lasting planning preferences or something they ask you to "
+        "remember, so Daybook uses it in future conversations and when planning the "
+        "week. Only call this when the user states a preference about how they work "
+        "or explicitly asks you to remember or forget something. Never store tasks "
+        "here (use add_task).",
+        {
+            "day_start": {"type": "string", "description": "Start of the working day, e.g. '08:30'."},
+            "day_end": {"type": "string", "description": "End of the working day, e.g. '18:00'."},
+            "work_days": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Days the user wants to plan work on, e.g. ['Monday', 'Tuesday'].",
+            },
+            "focus_minutes": {
+                "type": "integer",
+                "description": "How long the user can focus in one study block, in minutes.",
+            },
+            "break_minutes": {
+                "type": "integer",
+                "description": "Break the user wants between blocks, in minutes.",
+            },
+            "remember": {
+                "type": "string",
+                "description": "A short fact to remember, in the user's words, e.g. "
+                "'Statistics is my hardest course'.",
+            },
+            "forget": {"type": "string", "description": "A remembered fact to delete."},
+        },
+    ),
+    _tool(
         "estimate_task",
         "Ask for a fresh AI estimate of how long a task takes and how important it is. "
         "Only call this when the user asks to estimate a task. Use the task ID and "
@@ -163,8 +196,10 @@ TOOL_STATUS = {
     "update_task": "Updating the task…",
     "delete_task": "Deleting the task…",
     "estimate_task": "Estimating the task…",
+    "update_memory": "Saving that to memory…",
 }
-CHANGING_TOOLS = {"add_task", "complete_task", "update_task", "delete_task", "estimate_task"}
+CHANGING_TOOLS = {"add_task", "complete_task", "update_task", "delete_task", "estimate_task",
+                  "update_memory"}
 
 
 # --------------------------------------------------------------------------
@@ -366,6 +401,69 @@ def tool_delete_task(arguments, db_path, now, request_text=None):
     return f"Deleted task #{task_id} '{task['title']}'."
 
 
+# The user must have said something about how they work (or asked to
+# remember/forget) before the model may change the memory.
+_PREFERENCE_CUE = re.compile(
+    r"\b(remember|forget|prefer\w*|usually|always|never|normally|work\w*|hours?|start\w*|"
+    r"finish|stop|end|study|focus|concentrat\w*|break|pause|block|days?|weekends?|weekdays?|"
+    r"morning|afternoon|evening|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"i'?m|i am|my|note)\b",
+    re.IGNORECASE,
+)
+
+
+_DAY_PHRASES = [
+    (re.compile(r"\b(week ?days|monday (?:to|till|until|through|-) ?friday|mon ?- ?fri)\b", re.I), "weekdays"),
+    (re.compile(r"\b(week ?ends?|saturdays? and sundays?)\b", re.I), "weekends"),
+    (re.compile(r"\b(every ?day|all week|7 days a week|daily)\b", re.I), "every day"),
+]
+
+
+def _days_from_text(text):
+    """'weekdays' / 'weekends' / 'every day' in the user's words, if exactly one."""
+    found = {days for pattern, days in _DAY_PHRASES if pattern.search(text)}
+    return found.pop() if len(found) == 1 else None
+
+
+def tool_update_memory(arguments, db_path, now, request_text=None):
+    request_text = request_text or ""
+    if not _PREFERENCE_CUE.search(request_text):
+        return ("Error: the user didn't state a preference or ask you to remember anything, "
+                "so nothing was saved. Don't call update_memory unless they do.")
+    keys = ("day_start", "day_end", "work_days", "focus_minutes", "break_minutes")
+    changes = {key: arguments[key] for key in keys if arguments.get(key) not in (None, "", [])}
+    if changes and "work_days" not in changes:
+        # Small models often drop "on weekdays" while saving the hours.
+        days = _days_from_text(request_text)
+        if days:
+            changes["work_days"] = days
+    done = []
+    if changes:
+        profile = memory.update_profile(changes, db_path)
+        done.append(f"Saved preferences: {memory.describe_profile(profile)}.")
+    fact = arguments.get("remember")
+    if isinstance(fact, str) and fact.strip():
+        # Only remember what the user actually said: most of the fact's words
+        # must appear in their message (stops the model inventing memories).
+        words = _stems(fact)
+        if words and len(words & _stems(request_text)) * 2 < len(words):
+            return ("Error: that memory doesn't match what the user said. Save their own "
+                    "words, or ask them what to remember.")
+        saved = memory.add_fact(fact, "chat", db_path)
+        done.append(f"Remembered: '{saved['text']}'.")
+    forget = arguments.get("forget")
+    if isinstance(forget, str) and forget.strip():
+        match = memory.find_fact(forget, db_path)
+        if match is None:
+            done.append(f"No saved memory matches '{forget.strip()}'.")
+        else:
+            memory.delete_fact(match["id"], db_path)
+            done.append(f"Forgot: '{match['text']}'.")
+    if not done:
+        return "Error: give at least one preference, or something to remember or forget."
+    return " ".join(done)
+
+
 TOOL_FUNCTIONS = {
     "list_tasks": tool_list_tasks,
     "list_calendar_events": tool_list_calendar_events,
@@ -374,6 +472,7 @@ TOOL_FUNCTIONS = {
     "update_task": tool_update_task,
     "delete_task": tool_delete_task,
     "estimate_task": tool_estimate_task,
+    "update_memory": tool_update_memory,
 }
 
 
@@ -405,12 +504,12 @@ def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None, request_tex
 # Prompt and history
 # --------------------------------------------------------------------------
 
-def build_system_prompt(now):
+def build_system_prompt(now, db_path=None, earlier=None):
     week = ", ".join(
         f"{(now + timedelta(days=offset)):%a} = {(now + timedelta(days=offset)):%Y-%m-%d}"
         for offset in range(7)
     )
-    return (
+    prompt = (
         "You are Daybook, a concise, supportive daily-planning assistant that runs "
         "locally on the user's computer.\n"
         f"Right now it is {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}. "
@@ -431,12 +530,24 @@ def build_system_prompt(now):
         "title; never guess an ID. Confirm what you changed.\n"
         "- When you mention a task, include its ID, e.g. '#12 Pay phone bill'.\n"
         "- Don't announce that you are going to use a tool; just use it.\n"
+        "- When the user tells you a lasting preference (working hours, work days, "
+        "how long they can focus, breaks) or asks you to remember or forget "
+        "something, call update_memory. Use what you remember to personalise advice, "
+        "e.g. suggest hard tasks at the time of day they prefer.\n"
         "- Keep answers short: a few sentences or a short list."
     )
+    if db_path is not None:
+        try:
+            prompt += "\n\n" + memory.memory_prompt(db_path)
+        except Exception as error:  # memory is a bonus: never block the answer
+            print("Could not load memory:", repr(error))
+    if earlier:
+        prompt += "\n\n" + earlier
+    return prompt
 
 
-def trim_history(history):
-    """Keep the last few user/assistant text turns so the context stays small."""
+def _clean_history(history):
+    """Only user/assistant text messages (drops injected system messages etc.)."""
     cleaned = []
     for message in history or []:
         if not isinstance(message, dict):
@@ -444,7 +555,40 @@ def trim_history(history):
         role, content = message.get("role"), message.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
             cleaned.append({"role": role, "content": content.strip()[:2000]})
-    return cleaned[-MAX_HISTORY_MESSAGES:]
+    return cleaned
+
+
+def trim_history(history):
+    """Keep the last few user/assistant text turns so the context stays small."""
+    return _clean_history(history)[-MAX_HISTORY_MESSAGES:]
+
+
+def _shorten(text, limit):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def summarize_history(history):
+    """Condense the messages that trim_history drops into a few short lines.
+
+    Done in Python rather than by the model: it costs nothing on a CPU-only
+    laptop and can't invent things. The model still knows what was discussed
+    earlier (questions in full-ish, answers as their first sentence)."""
+    older = _clean_history(history)[:-MAX_HISTORY_MESSAGES]
+    if not older:
+        return None
+    skipped = max(0, len(older) - MAX_SUMMARY_MESSAGES)
+    lines = ["Summary of the earlier conversation (oldest first; task data may have "
+             "changed since, so use the tools for anything current):"]
+    if skipped:
+        lines.append(f"- ({skipped} even older messages left out)")
+    for message in older[-MAX_SUMMARY_MESSAGES:]:
+        if message["role"] == "user":
+            lines.append(f"- User asked: {_shorten(message['content'], 140)}")
+        else:
+            first = re.split(r"(?<=[.!?])\s", message["content"].strip(), maxsplit=1)[0]
+            lines.append(f"- You answered: {_shorten(first, 140)}")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -589,7 +733,7 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     """
     now = now or datetime.now()
     model = model or MODEL
-    messages = [{"role": "system", "content": build_system_prompt(now)}]
+    messages = [{"role": "system", "content": build_system_prompt(now, db_path, summarize_history(history))}]
     messages += trim_history(history)
     messages.append({"role": "user", "content": question.strip()})
     # What the user said (plus the recent conversation, for "delete it"):

@@ -2,15 +2,17 @@
 
 The logic is plain Python, so every placement can be explained:
 
-1. Free time per day = working hours minus calendar events (and, for today,
-   minus the time that has already passed).
+1. Free time per day = the user's working hours on their work days (from the
+   profile in memory.py) minus calendar events (and, for today, minus the time
+   that has already passed).
 2. Tasks are placed in priority order: tasks due in the next 2 days first (they
    can still be finished on time), then overdue tasks, then later deadlines,
    then tasks without a deadline. All-day events (birthdays, holidays) don't
    block time.
-3. Each task takes the earliest free time before its deadline. A task bigger
-   than one free gap is split into parts (at least 30 minutes each), across
-   days if needed.
+3. Each task takes the earliest free time before its deadline, in focus
+   blocks no longer than the user's focus length, with a break after each
+   block. A bigger task is split into parts (at least 30 minutes each, or one
+   focus block if that is shorter), across days if needed.
 4. If a task doesn't fit before its deadline, it gets a warning saying how
    much time is missing.
 
@@ -20,13 +22,12 @@ placed first, exactly where they were put; the rest is planned around them.
 
 from datetime import datetime, time, timedelta
 
+import memory
 import planner
 import priority
 from planner import DEFAULT_DB_PATH
 
 DEFAULT_ESTIMATE = 60      # minutes, used when a task has no estimate yet
-DAY_START = time(9, 0)     # working hours used for planning
-DAY_END = time(21, 0)
 MIN_PART = 30              # don't split tasks into pieces shorter than this
 SAVE_FIRST_DAYS = 2      # tasks due within this many days go before overdue ones
 PLAN_DAYS = 7
@@ -93,10 +94,16 @@ def _busy_minutes(intervals):
     return total
 
 
-def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
-                    day_start=DAY_START, day_end=DAY_END):
+def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS, profile=None):
     now = now or datetime.now()
     today = now.date()
+    profile = profile or memory.get_profile(db_path)
+    day_start = memory.clock_time(profile["day_start"])
+    day_end = memory.clock_time(profile["day_end"])
+    work_days = set(profile["work_days"])
+    focus = profile["focus_minutes"]
+    pause = timedelta(minutes=profile["break_minutes"])
+    min_part = min(MIN_PART, focus)
 
     # Calendar events of the coming days, in local time.
     events = []
@@ -115,12 +122,15 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
         if offset == 0:
             open_from = max(open_from, _round_up(now))
         open_until = datetime.combine(day, day_end)
-        free = [(open_from, open_until)] if open_from < open_until else []
+        work_day = day.weekday() in work_days
+        # Daybook plans nothing on days off (pinned tasks still go there).
+        free = [(open_from, open_until)] if work_day and open_from < open_until else []
         day_events = [e for e in events if e["start"].date() == day]
         for event in day_events:
             if not event["all_day"]:  # birthdays, holidays etc. don't block time
                 free = _subtract(free, event["start"], event["end"])
-        day_list.append({"date": day, "free": free, "events": day_events, "blocks": []})
+        day_list.append({"date": day, "free": free, "events": day_events, "blocks": [],
+                         "work_day": work_day})
 
     # Place tasks in priority order.
     tasks = sorted(
@@ -148,7 +158,7 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
             continue  # pinned to a day after this week: it's planned, just not shown
         due = planner._local_naive(task["due_at"]) if task["due_at"] else None
         overdue = bool(due and due < now)
-        day["free"] = _subtract(day["free"], pin, end)
+        day["free"] = _subtract(day["free"], pin, end + pause)
         day["blocks"].append(_block(task, pin, end, 1, 1, overdue, pinned=True))
         if due and not overdue and end > due:
             warnings.append({
@@ -170,19 +180,19 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
             new_free = []
             for start, end in day["free"]:
                 usable_end = min(end, limit) if limit else end
-                available = _minutes(start, usable_end) if usable_end > start else 0
-                take = min(remaining, available)
-                # Avoid tiny fragments unless it finishes the task.
-                if take < remaining and take < MIN_PART:
-                    take = 0
-                if take > 0:
-                    block_end = start + timedelta(minutes=take)
-                    parts.append((day, start, block_end))
+                cursor = start
+                # Fill this gap with focus blocks, each followed by a break.
+                while remaining > 0 and cursor < usable_end:
+                    take = min(remaining, _minutes(cursor, usable_end), focus)
+                    # Avoid tiny fragments unless it finishes the task.
+                    if take < remaining and take < min_part:
+                        break
+                    block_end = cursor + timedelta(minutes=take)
+                    parts.append((day, cursor, block_end))
                     remaining -= take
-                    if block_end < end:
-                        new_free.append((block_end, end))
-                else:
-                    new_free.append((start, end))
+                    cursor = block_end + pause
+                if cursor < end:
+                    new_free.append((cursor, end))
             day["free"] = new_free
         for number, (day, start, end) in enumerate(parts, 1):
             day["blocks"].append(_block(task, start, end, number, len(parts), overdue))
@@ -225,6 +235,7 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
             "task_minutes": task_minutes,
             "event_minutes": event_minutes,
             "free_minutes": sum(_minutes(s, e) for s, e in day["free"]),
+            "work_day": day["work_day"],
         })
     return {
         "days": result_days,
@@ -232,6 +243,7 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
         "day_start": day_start.strftime("%H:%M"),
         "day_end": day_end.strftime("%H:%M"),
         "default_estimate": DEFAULT_ESTIMATE,
+        "profile": profile,
     }
 
 

@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+import memory
 import planner
 import scheduler
 
@@ -31,8 +32,11 @@ class SchedulerTests(unittest.TestCase):
             self.db,
         )
 
-    def plan(self, now=NOW):
-        return scheduler.build_week_plan(self.db, now=now)
+    def plan(self, now=NOW, **profile):
+        # Plain profile (no breaks, long blocks) unless a test sets its own,
+        # so the basic placement rules are tested on their own.
+        settings = {**memory.DEFAULT_PROFILE, "focus_minutes": 480, "break_minutes": 0, **profile}
+        return scheduler.build_week_plan(self.db, now=now, profile=settings)
 
     def blocks(self, plan, title):
         return [
@@ -102,6 +106,41 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.blocks(plan, "Pinned"), [("2026-12-16T09:00", "2026-12-16T10:00")])
         self.assertEqual(self.blocks(plan, "Auto"), [("2026-12-16T10:00", "2026-12-16T10:30")])
         self.assertTrue(plan["days"][0]["blocks"][0]["pinned"])
+
+    def test_focus_blocks_and_breaks_from_the_profile(self):
+        planner.create_task("Report", None, self.db, estimated_minutes=240)
+        planner.create_task("Email", None, self.db, estimated_minutes=15)
+        plan = self.plan(focus_minutes=90, break_minutes=15)
+        # The quick email has the higher priority score, so it goes first.
+        self.assertEqual(self.blocks(plan, "Email"), [("2026-12-16T09:00", "2026-12-16T09:15")])
+        self.assertEqual(
+            self.blocks(plan, "Report"),
+            [("2026-12-16T09:30", "2026-12-16T11:00"), ("2026-12-16T11:15", "2026-12-16T12:45"),
+             ("2026-12-16T13:00", "2026-12-16T14:00")],
+        )
+
+    def test_working_hours_from_the_profile(self):
+        planner.create_task("Read", None, self.db, estimated_minutes=60)
+        plan = self.plan(day_start="13:30", day_end="17:00")
+        self.assertEqual(self.blocks(plan, "Read"), [("2026-12-16T13:30", "2026-12-16T14:30")])
+        self.assertEqual((plan["day_start"], plan["day_end"]), ("13:30", "17:00"))
+
+    def test_nothing_is_planned_on_days_off(self):
+        planner.create_task("Read", None, self.db, estimated_minutes=60)
+        # Wednesday 16 Dec is a day off: Thursday is the first work day.
+        plan = self.plan(work_days=[3, 4])
+        self.assertEqual(self.blocks(plan, "Read"), [("2026-12-17T09:00", "2026-12-17T10:00")])
+        self.assertFalse(plan["days"][0]["work_day"])
+        self.assertTrue(plan["days"][1]["work_day"])
+
+    def test_saved_profile_is_used_by_default(self):
+        memory.update_profile({"day_start": "10:00", "focus_minutes": 30, "break_minutes": 0}, self.db)
+        planner.create_task("Read", None, self.db, estimated_minutes=60)
+        plan = scheduler.build_week_plan(self.db, now=NOW)
+        self.assertEqual(
+            self.blocks(plan, "Read"),
+            [("2026-12-16T10:00", "2026-12-16T10:30"), ("2026-12-16T10:30", "2026-12-16T11:00")],
+        )
 
     def test_pinned_after_deadline_warns_and_unpin_replans(self):
         task = planner.create_task("Essay", "2026-12-16T12:00", self.db, estimated_minutes=60)
