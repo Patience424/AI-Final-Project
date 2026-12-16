@@ -119,6 +119,20 @@
     .send:disabled { opacity: .6; cursor: wait; }
     .privacy { margin: 0; padding: 0 16px 15px; color: #92948b; font-size: 10px; text-align: center; }
     .header-actions { display: flex; align-items: center; gap: 10px; }
+    .bell-wrap { position: relative; }
+    .bell-count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 4px; padding: 0 5px;
+      border-radius: 99px; background: #c84b31; color: white; font-size: 11px; }
+    .bell-panel { position: absolute; right: 0; top: calc(100% + 8px); z-index: 10; width: min(380px, calc(100vw - 30px));
+      max-height: 440px; overflow-y: auto; padding: 14px; border: 1px solid var(--line); border-radius: 14px;
+      background: var(--paper); box-shadow: 0 18px 50px rgba(30,35,30,.18); }
+    .bell-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .bell-note { margin: 8px 0 10px; color: var(--muted); font-size: 11.5px; }
+    .bell-list { display: grid; gap: 7px; }
+    .bell-item { padding: 9px 11px; border-radius: 10px; background: #f6f5f0; font-size: 12.5px; }
+    .bell-item.overdue { background: #fbefeb; }
+    .bell-item.unread { box-shadow: inset 3px 0 0 var(--orange); }
+    .bell-item strong { display: block; font-size: 11px; color: var(--muted); font-weight: 650; margin-bottom: 2px; }
+    .bell-item time { display: block; color: #9a9c93; font-size: 10.5px; margin-top: 3px; }
     .connect-button, .refresh-button {
       border: 1px solid var(--line); border-radius: 9px; padding: 8px 12px;
       color: var(--green); background: var(--paper); font-size: 12px; font-weight: 650;
@@ -260,6 +274,19 @@
       <div class="brand"><span class="brand-mark">d</span> daybook</div>
       <div class="header-actions">
         <div class="local-pill"><span id="ollama-dot" class="dot"></span><span id="ollama-status">Checking local AI…</span></div>
+        <div class="bell-wrap">
+          <button type="button" class="connect-button bell-button" id="bell-button" aria-haspopup="true" aria-expanded="false" aria-controls="bell-panel">
+            🔔 Reminders <span class="bell-count" id="bell-count" hidden>0</span>
+          </button>
+          <div class="bell-panel" id="bell-panel" hidden>
+            <div class="bell-head">
+              <strong>Deadline reminders</strong>
+              <button type="button" class="secondary" id="test-notification">Send test notification</button>
+            </div>
+            <p class="bell-note">You're reminded 24 hours and 2 hours before a deadline, and when a task becomes overdue, as a Windows notification and here. Daybook checks every minute while it's running.</p>
+            <div id="bell-list" class="bell-list"></div>
+          </div>
+        </div>
         <button type="button" class="connect-button" id="open-calendar-settings">Connect calendars</button>
       </div>
     </header>
@@ -1447,6 +1474,86 @@
     document.querySelectorAll(".suggestion").forEach(button => {
       button.addEventListener("click", () => askAssistant(button.textContent));
     });
+
+
+    // ---- Deadline reminders ------------------------------------------------
+    const bellButton = document.getElementById("bell-button");
+    const bellPanel = document.getElementById("bell-panel");
+    let reminders = [];
+    let newestReminder = null;  // null until the first load
+    let lastRead = 0;
+    try { lastRead = Number(localStorage.getItem("daybook-last-read-reminder") || 0); } catch {}
+
+    function renderReminders() {
+      const unread = reminders.filter(r => r.id > lastRead).length;
+      const count = document.getElementById("bell-count");
+      count.hidden = unread === 0;
+      count.textContent = unread;
+      const list = document.getElementById("bell-list");
+      list.replaceChildren();
+      if (!reminders.length) {
+        const empty = document.createElement("div");
+        empty.className = "bell-note";
+        empty.textContent = "No reminders yet.";
+        list.append(empty);
+        return;
+      }
+      for (const reminder of reminders) {
+        const item = document.createElement("div");
+        item.className = "bell-item" + (reminder.kind === "overdue" ? " overdue" : "") + (reminder.id > lastRead ? " unread" : "");
+        const heading = document.createElement("strong");
+        heading.textContent = reminder.heading;
+        const text = document.createElement("span");
+        text.textContent = reminder.message;
+        const when = document.createElement("time");
+        when.textContent = new Date(reminder.created_at).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+        item.append(heading, text, when);
+        list.append(item);
+      }
+    }
+
+    async function refreshReminders() {
+      const data = await api("/api/notifications");
+      const latest = data.notifications;
+      const topId = latest.length ? latest[0].id : 0;
+      if (newestReminder !== null) {
+        // Pop up reminders that arrived while the page is open.
+        const fresh = latest.filter(r => r.id > newestReminder);
+        if (fresh.length === 1) showToast(`🔔 ${fresh[0].message}`);
+        else if (fresh.length > 1) showToast(`🔔 ${fresh.length} new deadline reminders`);
+      }
+      newestReminder = Math.max(newestReminder || 0, topId);
+      reminders = latest;
+      renderReminders();
+    }
+
+    bellButton.addEventListener("click", () => {
+      const open = bellPanel.hidden;
+      bellPanel.hidden = !open;
+      bellButton.setAttribute("aria-expanded", String(open));
+      if (open && reminders.length) {
+        lastRead = Math.max(lastRead, reminders[0].id);
+        try { localStorage.setItem("daybook-last-read-reminder", String(lastRead)); } catch {}
+        setTimeout(renderReminders, 1500);  // keep the unread marks visible briefly
+      }
+    });
+    document.addEventListener("click", event => {
+      if (!bellPanel.hidden && !event.target.closest(".bell-wrap")) {
+        bellPanel.hidden = true;
+        bellButton.setAttribute("aria-expanded", "false");
+        renderReminders();
+      }
+    });
+    document.getElementById("test-notification").addEventListener("click", async () => {
+      try {
+        const result = await api("/api/notifications/test", { method: "POST", body: "{}" });
+        showToast(result.desktop
+          ? "Test sent: look for the Windows notification (bottom right)."
+          : "Windows notifications aren't available; reminders still show here and in the console.");
+      } catch (error) { showToast(error.message); }
+    });
+    refreshReminders().catch(() => {});
+    setInterval(() => refreshReminders().catch(() => {}), 30 * 1000);
 
     const today = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(new Date());
     document.getElementById("today-label").textContent = today.toUpperCase();

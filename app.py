@@ -4,10 +4,11 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from agent import run_agent
 from scheduler import build_week_plan
+import notifications
 from planner import (
     DEFAULT_DB_PATH,
     MODEL,
@@ -120,6 +121,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self.wfile.write(page)
         elif path == "/api/tasks":
             self._send_json({"tasks": list_tasks(self.db_path)})
+        elif path == "/api/notifications":
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                after = int(query.get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            self._send_json({"notifications": notifications.recent_notifications(self.db_path, after)})
         elif path == "/api/plan":
             self._send_json(build_week_plan(self.db_path))
         elif path == "/api/health":
@@ -156,6 +164,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
                 if task and data.get("planned_at"):
                     task = update_task(task["id"], planned_at=data["planned_at"], db_path=self.db_path)
                 self._send_json({"task": task}, 201)
+            elif path == "/api/notifications/test":
+                self._send_json(notifications.send_test())
             elif path == "/api/events":
                 event_id = add_local_event(
                     data.get("title"), data.get("start_at"), data.get("end_at"), self.db_path
@@ -302,6 +312,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
 def main():
     PlannerHandler.db_path = DEFAULT_DB_PATH
     server = ThreadingHTTPServer(("127.0.0.1", 8000), PlannerHandler)
+    reminders = notifications.ReminderThread(PlannerHandler.db_path)
+    reminders.start()  # deadline reminders: checks every minute in the background
     print(f"Daily Planner is running at http://127.0.0.1:8000 (Ollama model: {MODEL})")
     print("Press Ctrl+C to stop.")
     try:
@@ -309,6 +321,7 @@ def main():
     except KeyboardInterrupt:
         print("\nStopping Daily Planner.")
     finally:
+        reminders.stop()
         server.server_close()
 
 

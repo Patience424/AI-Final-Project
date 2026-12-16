@@ -43,6 +43,20 @@ python app.py
 To change the Ollama API address, set `OLLAMA_URL` (defaults to
 `http://127.0.0.1:11434`).
 
+## Deadline reminders
+
+While Daybook is running, a background thread checks your tasks every minute
+and reminds you **24 hours before** a deadline, **2 hours before**, and when a
+task becomes **overdue**. Each reminder is sent once (recorded in the
+database); changing a deadline starts its reminders fresh. If several apply
+at once, only the most urgent one is sent, and many reminders at the same
+time are grouped into one pop-up.
+
+Reminders appear as a Windows notification (via `plyer`), in the console,
+and under **🔔 Reminders** in Daybook. Use **Send test notification** there
+to check that Windows notifications work (Windows *Focus*/*Do not disturb*
+can hide them; they still appear in Daybook).
+
 ## Model choice
 
 `python compare_models.py` runs seven test prompts (reading tasks, overdue,
