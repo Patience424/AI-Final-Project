@@ -1,0 +1,116 @@
+# Daybook — Daily Planner
+
+A small, local-first daily planner. Save tasks and optional deadlines, mark tasks
+complete, and ask a local Ollama model for a concise overview or a suggestion
+for what to start next.
+
+## Requirements
+
+- Python 3.10 or newer
+- Ollama installed and running
+- A local Ollama model (defaults to `phi3:latest`)
+- For Outlook sign-in, the packages in `requirements.txt`
+
+Pull the default model if needed:
+
+```powershell
+ollama pull phi3
+```
+
+## Run
+
+From this folder:
+
+```powershell
+python -m pip install -r requirements.txt
+python app.py
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Tasks are stored in
+`data/tasks.sqlite3` and remain on this device.
+
+To fill the planner with realistic sample tasks and calendar events for testing
+or a demo (dates are relative to today), run `python seed_data.py`. Remove them
+again with `python seed_data.py --clear`; your own tasks are not touched.
+
+To select another model, set `OLLAMA_MODEL` before starting the app:
+
+```powershell
+$env:OLLAMA_MODEL = "llama3.1"
+python app.py
+```
+
+To change the Ollama API address, set `OLLAMA_URL` (defaults to
+`http://127.0.0.1:11434`).
+
+## Connect calendars
+
+Open **Connect calendars** in Daybook. Daybook only makes read requests to both
+calendars. Note that a Canvas personal access token may itself allow broader
+Canvas API access if exposed, depending on your institution's configuration.
+Events appear in the planner, are checked before the assistant answers, and
+sync on page load and every five minutes.
+
+### Calendar feed link (personal calendars, no setup)
+
+The simplest option, and the one to use if your school blocks app
+registrations or Canvas tokens. Any calendar that offers a private iCal (.ics)
+link works. Repeating events and time zones are handled.
+
+- **Google Calendar:** Settings → your calendar → **Secret address in iCal format**.
+- **Outlook.com (personal):** Settings → Calendar → Shared calendars →
+  **Publish a calendar** → choose "Can view all details" → copy the **ICS** link.
+- **iCloud:** in the Calendar app, share the calendar as a **Public Calendar** and
+  copy the link (starts with `webcal://`).
+- **Canvas:** open **Calendar** and click **Calendar Feed** (bottom right).
+
+Paste the link into **Calendar feed link** in Daybook and choose **Connect
+calendar feed**. Anyone with the link can see your events, so Daybook encrypts
+it on this device and never sends it to Ollama.
+
+### Canvas · Thomas More
+
+1. Sign in to [Thomas More Canvas](https://thomasmore.instructure.com).
+2. Open **Account → Settings** and create a new **Approved Integration** access
+   token. Copy it once.
+3. In Daybook, open **Connect calendars**, paste the token into the Canvas
+   field, and choose **Connect Canvas**.
+
+Daybook validates the token against the Canvas calendar API before saving it.
+
+### Microsoft 365 Outlook
+
+Microsoft requires the user to approve calendar access for a public client app.
+Create one in the [Microsoft Entra admin center](https://entra.microsoft.com/):
+
+1. Go to **Identity → Applications → App registrations → New registration**.
+   Register the app for accounts in this organizational directory.
+2. Under **Authentication**, enable **Allow public client flows**. A client
+   secret and redirect URI are not needed.
+3. Under **API permissions**, add the Microsoft Graph **delegated**
+   `Calendars.ReadBasic` permission. Your school may require an administrator to
+   approve consent.
+4. Copy the app's **Application (client) ID** into Daybook and choose **Save
+   app ID**.
+5. Choose **Sign in to Outlook**, open Microsoft's verification page, enter
+   the one-time code, and approve the read-only request with your school
+   account.
+
+Credentials and the Microsoft token cache are encrypted for your Windows user
+with Windows Data Protection (DPAPI), rather than stored in the task database.
+The Canvas token is never sent to Ollama; only calendar event details needed
+for planning are included in the local AI prompt. Use **Disconnect** in the
+calendar settings to remove a provider's saved credentials and synced events.
+
+## Tests
+
+Run the tests with:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+The assistant loads matching open tasks from the local database before each
+question, then sends the question and task results to Ollama. If there are no
+matching tasks, it gives a direct empty-state answer rather than asking the
+model to guess. It never requires an online AI service.

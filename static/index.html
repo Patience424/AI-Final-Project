@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f4f0">
+  <title>Daybook — Daily Planner</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #20231f;
+      --muted: #73776e;
+      --line: #e7e6df;
+      --paper: #fffefa;
+      --canvas: #f5f4f0;
+      --green: #355b42;
+      --green-soft: #e9f0e9;
+      --orange: #d37846;
+      --shadow: 0 16px 48px rgba(43, 46, 37, .06);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 15px/1.5 "Segoe UI", Inter, system-ui, sans-serif;
+    }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    .shell { max-width: 1160px; padding: 28px 28px 56px; margin: auto; }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 44px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-size: 18px; font-weight: 700; letter-spacing: -.04em; }
+    .brand-mark {
+      display: grid; width: 35px; height: 35px; place-items: center;
+      border-radius: 12px; background: var(--green); color: white; font-size: 18px;
+    }
+    .local-pill {
+      display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+      border: 1px solid var(--line); border-radius: 99px; color: var(--muted);
+      font-size: 12px; background: rgba(255,255,255,.55);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #9c9e96; }
+    .dot.connected { background: #4a8d5d; }
+    .intro { margin-bottom: 28px; }
+    .eyebrow { color: var(--green); text-transform: uppercase; letter-spacing: .13em; font-size: 11px; font-weight: 700; }
+    h1 { margin: 6px 0 5px; font-size: clamp(32px, 5vw, 46px); line-height: 1.12; letter-spacing: -.06em; font-weight: 650; }
+    .subtitle { margin: 0; color: var(--muted); }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 370px; gap: 22px; align-items: start; }
+    .card { background: var(--paper); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow); }
+    .tasks-card { padding: 24px; }
+    .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    h2 { margin: 0; font-size: 17px; letter-spacing: -.025em; }
+    .count { color: var(--muted); font-size: 12px; }
+    .task-form { display: grid; grid-template-columns: 1fr auto; gap: 10px; margin: 20px 0 24px; }
+    .task-input-wrap { display: flex; gap: 9px; }
+    input {
+      min-width: 0; border: 1px solid var(--line); background: white;
+      border-radius: 10px; padding: 11px 12px; color: var(--ink); outline: none;
+    }
+    input:focus { border-color: #74947b; box-shadow: 0 0 0 3px rgba(53,91,66,.09); }
+    #task-title { flex: 1; }
+    #task-due { width: 205px; font-size: 13px; color: var(--muted); }
+    .primary {
+      border: 0; border-radius: 10px; padding: 0 17px;
+      background: var(--green); color: #fff; font-weight: 650;
+      transition: background .15s, transform .15s;
+    }
+    .primary:hover { background: #294a34; transform: translateY(-1px); }
+    .task-list { display: grid; gap: 8px; }
+    .task {
+      display: grid; grid-template-columns: 21px 1fr auto; gap: 12px;
+      align-items: center; padding: 13px 10px; border-bottom: 1px solid #f0efe9;
+    }
+    .task:last-child { border-bottom: 0; }
+    .task input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--green); cursor: pointer; }
+    .task-title { overflow-wrap: anywhere; font-weight: 550; }
+    .task.completed .task-title { text-decoration: line-through; color: #95978f; }
+    .due { color: var(--muted); font-size: 12px; white-space: nowrap; }
+    .due.overdue { color: #b45137; }
+    .delete {
+      border: 0; background: transparent; color: #a4a49c; padding: 3px 6px;
+      border-radius: 6px; font-size: 17px; line-height: 1;
+    }
+    .delete:hover { background: #f7e9e5; color: #a4442b; }
+    .task-actions { display: flex; align-items: center; gap: 9px; }
+    .empty { padding: 34px 12px 25px; text-align: center; color: var(--muted); }
+    .empty-icon { font-size: 26px; margin-bottom: 5px; }
+    .empty p { margin: 4px; }
+    .assistant { overflow: hidden; }
+    .assistant-head { padding: 21px 21px 17px; border-bottom: 1px solid var(--line); }
+    .assistant-title { display: flex; align-items: center; gap: 10px; }
+    .spark { display: grid; width: 31px; height: 31px; place-items: center; border-radius: 10px; background: var(--green-soft); color: var(--green); }
+    .assistant-head p { margin: 7px 0 0 41px; color: var(--muted); font-size: 12px; }
+    .chat-body { height: 340px; padding: 17px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .bubble { max-width: 94%; padding: 11px 13px; border-radius: 13px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .bubble.assistant-msg { align-self: flex-start; background: #f2f2ed; border-top-left-radius: 4px; }
+    .bubble.user-msg { align-self: flex-end; background: var(--green); color: white; border-top-right-radius: 4px; }
+    .bubble.error { color: #963e2b; background: #fbefeb; }
+    .suggestions { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 16px 14px; }
+    .suggestion {
+      border: 1px solid var(--line); border-radius: 99px; padding: 6px 10px;
+      color: #555a51; background: transparent; font-size: 11px; transition: background .15s;
+    }
+    .suggestion:hover { background: var(--green-soft); }
+    .chat-form { display: flex; gap: 8px; padding: 0 15px 16px; }
+    #question { flex: 1; font-size: 13px; }
+    .send {
+      width: 42px; border: 0; border-radius: 10px; background: var(--green);
+      color: white; font-size: 18px;
+    }
+    .send:disabled { opacity: .6; cursor: wait; }
+    .privacy { margin: 0; padding: 0 16px 15px; color: #92948b; font-size: 10px; text-align: center; }
+    .header-actions { display: flex; align-items: center; gap: 10px; }
+    .connect-button, .refresh-button {
+      border: 1px solid var(--line); border-radius: 9px; padding: 8px 12px;
+      color: var(--green); background: var(--paper); font-size: 12px; font-weight: 650;
+    }
+    .connect-button:hover, .refresh-button:hover { background: var(--green-soft); }
+    .calendar-card { grid-column: 1 / -1; padding: 22px 24px; }
+    .calendar-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .calendar-heading-actions { display: flex; gap: 8px; align-items: center; }
+    .calendar-statuses { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 16px; }
+    .provider-status {
+      padding: 5px 9px; border: 1px solid var(--line); border-radius: 99px;
+      color: var(--muted); font-size: 11px;
+    }
+    .provider-status.connected { color: var(--green); background: var(--green-soft); border-color: #dce8dc; }
+    .provider-status.error { color: #963e2b; background: #fbefeb; border-color: #f0d7cf; }
+    .calendar-list { display: grid; gap: 8px; }
+    .calendar-event {
+      display: grid; grid-template-columns: minmax(110px, 150px) minmax(0, 1fr) auto;
+      align-items: center; gap: 14px; padding: 12px 10px;
+      border-bottom: 1px solid #f0efe9;
+    }
+    .calendar-event:last-child { border-bottom: 0; }
+    .event-time { color: var(--muted); font-size: 12px; }
+    .event-title { font-weight: 600; overflow-wrap: anywhere; }
+    .event-source { color: var(--muted); font-size: 11px; }
+    .calendar-note { color: var(--muted); font-size: 12px; }
+    .dialog {
+      width: min(580px, calc(100vw - 28px)); max-height: 88vh; overflow-y: auto;
+      border: 1px solid var(--line); border-radius: 18px; padding: 0;
+      color: var(--ink); background: var(--paper); box-shadow: 0 24px 80px rgba(20,25,20,.25);
+    }
+    .dialog::backdrop { background: rgba(25, 30, 25, .48); backdrop-filter: blur(2px); }
+    .dialog-content { padding: 24px; }
+    .dialog-top { display: flex; justify-content: space-between; gap: 14px; align-items: start; margin-bottom: 18px; }
+    .dialog-top h2 { font-size: 20px; }
+    .dialog-top p, .dialog-copy { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+    .dialog-close { border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 23px; }
+    .integration { padding: 16px 0; border-top: 1px solid var(--line); }
+    .integration h3 { margin: 0 0 5px; font-size: 14px; }
+    .integration form { display: grid; gap: 9px; margin-top: 12px; }
+    .integration input { width: 100%; }
+    .integration .primary { min-height: 40px; }
+    .integration-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .secondary {
+      border: 1px solid var(--line); border-radius: 9px; padding: 8px 11px;
+      color: #555a51; background: white; font-size: 12px;
+    }
+    .secondary:disabled { opacity: .5; cursor: not-allowed; }
+    .flow-box { margin-top: 10px; padding: 12px; border-radius: 10px; background: var(--green-soft); font-size: 12px; }
+    .flow-code { display: block; margin: 5px 0; color: var(--green); font-size: 22px; font-weight: 750; letter-spacing: .12em; }
+    .form-error { color: #963e2b; font-size: 12px; }
+    .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #252a25; color: white; padding: 10px 15px; border-radius: 10px; font-size: 13px; box-shadow: var(--shadow); z-index: 3; }
+    .toast[hidden] { display: none; }
+    @media (max-width: 850px) { .layout { grid-template-columns: 1fr; } .assistant { max-width: none; } .chat-body { height: 280px; } }
+    @media (max-width: 600px) {
+      .shell { padding: 20px 15px 36px; }
+      header { margin-bottom: 33px; }
+      .task-form { grid-template-columns: 1fr; }
+      .task-input-wrap { flex-direction: column; }
+      #task-due { width: 100%; }
+      .primary { min-height: 43px; }
+      .tasks-card { padding: 19px 15px; }
+      .due { white-space: normal; text-align: right; }
+      .local-pill { display: none; }
+      .calendar-card { padding: 18px 14px; }
+      .calendar-event { grid-template-columns: 1fr auto; gap: 4px 10px; }
+      .event-time { grid-column: 1 / -1; }
+      .event-source { grid-column: 1 / -1; }
+      .dialog-content { padding: 19px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div class="brand"><span class="brand-mark">d</span> daybook</div>
+      <div class="header-actions">
+        <div class="local-pill"><span id="ollama-dot" class="dot"></span><span id="ollama-status">Checking local AI…</span></div>
+        <button type="button" class="connect-button" id="open-calendar-settings">Connect calendars</button>
+      </div>
+    </header>
+    <section class="intro">
+      <div class="eyebrow" id="today-label">YOUR DAY, IN FOCUS</div>
+      <h1>A little more in order.</h1>
+      <p class="subtitle">Keep your tasks close. Make space for what matters.</p>
+    </section>
+    <div class="layout">
+      <section class="card tasks-card" aria-labelledby="tasks-heading">
+        <div class="section-heading">
+          <h2 id="tasks-heading">Your tasks</h2>
+          <span class="count" id="task-count"></span>
+        </div>
+        <form class="task-form" id="task-form">
+          <div class="task-input-wrap">
+            <input id="task-title" name="title" type="text" maxlength="200" placeholder="Add a task to your list…" aria-label="Task name" required>
+            <input id="task-due" name="due_at" type="datetime-local" aria-label="Optional deadline">
+          </div>
+          <button class="primary" type="submit">Add task</button>
+        </form>
+        <div id="task-list" class="task-list" aria-live="polite"></div>
+      </section>
+      <section class="card assistant" aria-labelledby="assistant-heading">
+        <div class="assistant-head">
+          <div class="assistant-title"><span class="spark">✳</span><h2 id="assistant-heading">Your planning companion</h2></div>
+          <p>Ask what’s on your plate. We’ll find a good place to start.</p>
+        </div>
+        <div id="chat-body" class="chat-body" aria-live="polite">
+          <div class="bubble assistant-msg">Hi! I can help you see what’s due and choose a first step. What would you like to know?</div>
+        </div>
+        <div class="suggestions">
+          <button type="button" class="suggestion">What should I focus on today?</button>
+          <button type="button" class="suggestion">What’s coming up soon?</button>
+          <button type="button" class="suggestion">Help me pick a task</button>
+        </div>
+        <form class="chat-form" id="chat-form">
+          <input id="question" type="text" maxlength="1000" placeholder="Ask about your day…" aria-label="Ask the assistant" required>
+          <button class="send" id="send-button" type="submit" aria-label="Send question">↑</button>
+        </form>
+        <p class="privacy">Your tasks stay on this device. AI runs locally with Ollama.</p>
+      </section>
+      <section class="card calendar-card" aria-labelledby="calendar-heading">
+        <div class="calendar-heading">
+          <div>
+            <h2 id="calendar-heading">Your calendar</h2>
+            <div class="calendar-note">Events from the next 7 days · auto-syncs every 5 minutes</div>
+          </div>
+          <div class="calendar-heading-actions">
+            <button type="button" class="refresh-button" id="refresh-calendar">Sync now</button>
+          </div>
+        </div>
+        <div id="calendar-statuses" class="calendar-statuses" aria-live="polite"></div>
+        <div id="calendar-list" class="calendar-list" aria-live="polite">
+          <div class="calendar-note">Checking your connected calendars…</div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <dialog class="dialog" id="calendar-dialog" aria-labelledby="calendar-dialog-title">
+    <div class="dialog-content">
+      <div class="dialog-top">
+        <div>
+          <h2 id="calendar-dialog-title">Connect your calendars</h2>
+          <p>Daybook only reads calendar data. Your events stay in this local planner.</p>
+        </div>
+        <button type="button" class="dialog-close" id="close-calendar-settings" aria-label="Close">×</button>
+      </div>
+      <section class="integration">
+        <h3>Calendar feed link (Google, Outlook.com, iCloud, Canvas)</h3>
+        <p class="dialog-copy">Works with a personal calendar and needs no app setup. Copy your calendar's private iCal (.ics) link: in Google Calendar, Settings → your calendar → “Secret address in iCal format”. In Outlook.com, Settings → Calendar → Shared calendars → Publish a calendar → ICS link. In Canvas, Calendar → “Calendar Feed”. Anyone with this link can see your events, so it is encrypted on this device and never sent to the AI.</p>
+        <form id="ics-form">
+          <input id="ics-url" type="password" maxlength="2048" autocomplete="off" placeholder="Paste a https:// or webcal:// calendar link" aria-label="Calendar feed link" required>
+          <button class="primary" type="submit">Connect calendar feed</button>
+        </form>
+        <div class="integration-actions">
+          <button type="button" class="secondary" id="disconnect-ics" hidden>Disconnect</button>
+        </div>
+        <div id="ics-error" class="form-error" role="status"></div>
+      </section>
+      <section class="integration">
+        <h3>Microsoft 365 Outlook</h3>
+        <p class="dialog-copy">Set up a public-client app once, then sign in with your school account. Daybook requests read-only calendar access.</p>
+        <form id="outlook-config-form">
+          <input id="outlook-client-id" type="text" maxlength="36" placeholder="Microsoft app (client) ID" aria-label="Microsoft app client ID" required>
+          <button class="primary" type="submit">Save app ID</button>
+        </form>
+        <div class="integration-actions">
+          <button type="button" class="secondary" id="connect-outlook" disabled>Sign in to Outlook</button>
+          <button type="button" class="secondary" id="disconnect-outlook" hidden>Disconnect</button>
+        </div>
+        <div id="outlook-flow" class="flow-box" hidden></div>
+        <div id="outlook-error" class="form-error" role="status"></div>
+        <p class="dialog-copy">Setup steps are in the project README under “Connect calendars”. No Microsoft password or client secret is needed by Daybook.</p>
+      </section>
+      <section class="integration">
+        <h3>Canvas · Thomas More</h3>
+        <p class="dialog-copy">Create a personal Canvas access token in Canvas Settings. Daybook uses it only for read requests; Canvas tokens may allow broader access if exposed. It is encrypted on this Windows device.</p>
+        <form id="canvas-form">
+          <input id="canvas-token" type="password" maxlength="4096" autocomplete="off" placeholder="Paste your Canvas access token here" aria-label="Canvas access token" required>
+          <button class="primary" type="submit">Connect Canvas</button>
+        </form>
+        <div class="integration-actions">
+          <button type="button" class="secondary" id="disconnect-canvas" hidden>Disconnect</button>
+        </div>
+        <div id="canvas-error" class="form-error" role="status"></div>
+      </section>
+      <p class="privacy">Calendar credentials are encrypted with Windows Data Protection. You can disconnect any calendar at any time.</p>
+    </div>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script>
+    const taskList = document.getElementById("task-list");
+    const taskCount = document.getElementById("task-count");
+    const calendarList = document.getElementById("calendar-list");
+    const calendarStatuses = document.getElementById("calendar-statuses");
+    const toast = document.getElementById("toast");
+    const calendarDialog = document.getElementById("calendar-dialog");
+    const providerNames = { ics: "Calendar feed", outlook: "Outlook", canvas: "Canvas" };
+    let toastTimer;
+
+    function showToast(message) {
+      toast.textContent = message;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
+    }
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Something went wrong.");
+      return data;
+    }
+
+    function dueLabel(value, completed) {
+      if (!value) return "No deadline";
+      const due = new Date(value);
+      const now = new Date();
+      const overdue = due < now && !completed;
+      const formatted = new Intl.DateTimeFormat(undefined, {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+      }).format(due);
+      return { text: formatted, overdue };
+    }
+
+    function renderTasks(tasks) {
+      const openCount = tasks.filter(task => !task.completed).length;
+      taskCount.textContent = `${openCount} open`;
+      taskList.replaceChildren();
+      if (!tasks.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        const icon = document.createElement("div");
+        icon.className = "empty-icon";
+        icon.textContent = "✳";
+        const title = document.createElement("p");
+        title.textContent = "Nothing on your list just yet.";
+        const hint = document.createElement("p");
+        hint.textContent = "Add a task above to get started.";
+        empty.append(icon, title, hint);
+        taskList.append(empty);
+        return;
+      }
+      for (const task of tasks) {
+        const row = document.createElement("div");
+        row.className = `task${task.completed ? " completed" : ""}`;
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = task.completed;
+        checkbox.setAttribute("aria-label", `Mark ${task.title} ${task.completed ? "incomplete" : "complete"}`);
+        checkbox.addEventListener("change", async () => {
+          try {
+            await api(`/api/tasks/${task.id}`, {
+              method: "PATCH", body: JSON.stringify({ completed: checkbox.checked })
+            });
+            await refreshTasks();
+          } catch (error) {
+            showToast(error.message);
+            checkbox.checked = !checkbox.checked;
+          }
+        });
+        const title = document.createElement("span");
+        title.className = "task-title";
+        title.textContent = task.title;
+        const actions = document.createElement("div");
+        actions.className = "task-actions";
+        const due = document.createElement("span");
+        const dueInfo = dueLabel(task.due_at, task.completed);
+        if (typeof dueInfo === "string") {
+          due.textContent = dueInfo;
+        } else {
+          due.textContent = dueInfo.text;
+          if (dueInfo.overdue) {
+            due.classList.add("overdue");
+            due.title = "Past deadline";
+          }
+        }
+        due.classList.add("due");
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "delete";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `Delete ${task.title}`);
+        remove.addEventListener("click", async () => {
+          try {
+            await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+            await refreshTasks();
+          } catch (error) { showToast(error.message); }
+        });
+        actions.append(due, remove);
+        row.append(checkbox, title, actions);
+        taskList.append(row);
+      }
+    }
+
+    async function refreshTasks() {
+      const data = await api("/api/tasks");
+      renderTasks(data.tasks);
+    }
+
+    function renderCalendar(data) {
+      const providers = data.providers || {};
+      calendarStatuses.replaceChildren();
+      for (const [key, name] of Object.entries(providerNames)) {
+        const status = providers[key] || {};
+        const badge = document.createElement("span");
+        badge.className = "provider-status";
+        if (status.error) {
+          badge.classList.add("error");
+          badge.textContent = `${name}: ${status.error}`;
+        } else if (status.connected) {
+          badge.classList.add("connected");
+          badge.textContent = `${name}: connected · ${status.event_count || 0} events`;
+        } else {
+          badge.textContent = `${name}: not connected`;
+        }
+        calendarStatuses.append(badge);
+      }
+
+      calendarList.replaceChildren();
+      if (!data.events.length) {
+        const empty = document.createElement("div");
+        empty.className = "calendar-note";
+        empty.textContent = "No calendar events in the next 7 days. Use “Connect calendars” to import your schedule.";
+        calendarList.append(empty);
+        return;
+      }
+      for (const event of data.events) {
+        const row = document.createElement("div");
+        row.className = "calendar-event";
+        const when = document.createElement("span");
+        when.className = "event-time";
+        when.textContent = new Intl.DateTimeFormat(undefined, {
+          weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+        }).format(new Date(event.start_at));
+        const title = document.createElement("span");
+        title.className = "event-title";
+        title.textContent = event.title;
+        let displayTitle = title;
+        const source = document.createElement("span");
+        source.className = "event-source";
+        source.textContent = providerNames[event.provider]
+          || (event.provider === "demo" ? "Sample data" : "Calendar");
+        if (event.location) source.textContent += ` · ${event.location}`;
+        let safeEventUrl = false;
+        if (event.web_url) {
+          try { safeEventUrl = new URL(event.web_url).protocol === "https:"; }
+          catch { safeEventUrl = false; }
+        }
+        if (safeEventUrl) {
+          const link = document.createElement("a");
+          link.href = event.web_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.className = "event-title";
+          link.textContent = event.title;
+          displayTitle = link;
+        }
+        row.append(when, displayTitle, source);
+        calendarList.append(row);
+      }
+    }
+
+    async function refreshCalendar() {
+      const button = document.getElementById("refresh-calendar");
+      button.disabled = true;
+      try {
+        const data = await api("/api/calendars");
+        renderCalendar(data);
+        await updateConnectionSettings();
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function updateConnectionSettings() {
+      const data = await api("/api/calendars/status");
+      const providers = data.providers;
+      document.getElementById("connect-outlook").disabled = !providers.outlook.configured;
+      document.getElementById("disconnect-outlook").hidden = !providers.outlook.connected;
+      document.getElementById("disconnect-canvas").hidden = !providers.canvas.connected;
+      document.getElementById("disconnect-ics").hidden = !providers.ics.connected;
+    }
+
+    async function pollOutlookSignIn(flow) {
+      const flowBox = document.getElementById("outlook-flow");
+      const finishAt = Date.now() + flow.expires_in * 1000;
+      while (Date.now() < finishAt) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        try {
+          const status = await api(`/api/calendars/outlook/status/${flow.flow_id}`);
+          if (status.state === "connected") {
+            flowBox.textContent = "Outlook connected. Syncing your calendar…";
+            await refreshCalendar();
+            return;
+          }
+          if (status.state === "error" || status.state === "not_found") {
+            flowBox.textContent = status.message || "Sign-in expired. Please try again.";
+            document.getElementById("outlook-error").textContent = status.message || "";
+            return;
+          }
+        } catch (error) {
+          document.getElementById("outlook-error").textContent = error.message;
+          return;
+        }
+      }
+      flowBox.textContent = "Sign-in expired. Please try connecting again.";
+    }
+
+    function addMessage(text, type) {
+      const bubble = document.createElement("div");
+      bubble.className = `bubble ${type}`;
+      bubble.textContent = text;
+      document.getElementById("chat-body").append(bubble);
+      bubble.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      return bubble;
+    }
+
+    document.getElementById("task-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const titleInput = document.getElementById("task-title");
+      const dueInput = document.getElementById("task-due");
+      try {
+        await api("/api/tasks", {
+          method: "POST",
+          body: JSON.stringify({ title: titleInput.value, due_at: dueInput.value || null })
+        });
+        titleInput.value = "";
+        dueInput.value = "";
+        await refreshTasks();
+        titleInput.focus();
+        showToast("Task added.");
+      } catch (error) { showToast(error.message); }
+    });
+
+    async function askAssistant(question) {
+      addMessage(question, "user-msg");
+      const pending = addMessage("Let me check your tasks…", "assistant-msg");
+      const send = document.getElementById("send-button");
+      send.disabled = true;
+      try {
+        const data = await api("/api/chat", {
+          method: "POST", body: JSON.stringify({ question })
+        });
+        pending.textContent = data.answer;
+      } catch (error) {
+        pending.textContent = error.message;
+        pending.classList.add("error");
+      } finally {
+        send.disabled = false;
+      }
+    }
+
+    document.getElementById("open-calendar-settings").addEventListener("click", async () => {
+      calendarDialog.showModal();
+      document.getElementById("outlook-error").textContent = "";
+      document.getElementById("canvas-error").textContent = "";
+      document.getElementById("ics-error").textContent = "";
+      try { await updateConnectionSettings(); }
+      catch (error) { showToast(error.message); }
+    });
+    document.getElementById("close-calendar-settings").addEventListener("click", () => calendarDialog.close());
+    document.getElementById("outlook-config-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const input = document.getElementById("outlook-client-id");
+      const errorBox = document.getElementById("outlook-error");
+      errorBox.textContent = "";
+      try {
+        await api("/api/calendars/outlook/configure", {
+          method: "POST", body: JSON.stringify({ client_id: input.value.trim() })
+        });
+        input.value = "";
+        await updateConnectionSettings();
+        showToast("Microsoft app ID saved on this device.");
+      } catch (error) { errorBox.textContent = error.message; }
+    });
+    document.getElementById("connect-outlook").addEventListener("click", async () => {
+      const errorBox = document.getElementById("outlook-error");
+      const flowBox = document.getElementById("outlook-flow");
+      errorBox.textContent = "";
+      flowBox.hidden = false;
+      flowBox.textContent = "Starting Microsoft sign-in…";
+      try {
+        const flow = await api("/api/calendars/outlook/start", {
+          method: "POST", body: JSON.stringify({})
+        });
+        const verification = new URL(flow.verification_uri);
+        if (verification.protocol !== "https:" || !["microsoft.com", "www.microsoft.com", "microsoftonline.com"].includes(verification.hostname)) {
+          throw new Error("Microsoft returned an unexpected sign-in address.");
+        }
+        flowBox.replaceChildren();
+        const instructions = document.createElement("span");
+        instructions.textContent = "Open Microsoft's sign-in page and enter this one-time code:";
+        const code = document.createElement("strong");
+        code.className = "flow-code";
+        code.textContent = flow.user_code;
+        const link = document.createElement("a");
+        link.href = verification.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open Microsoft sign-in";
+        flowBox.append(instructions, code, link);
+        pollOutlookSignIn(flow);
+      } catch (error) {
+        flowBox.hidden = true;
+        errorBox.textContent = error.message;
+      }
+    });
+    document.getElementById("canvas-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const input = document.getElementById("canvas-token");
+      const token = input.value;
+      const errorBox = document.getElementById("canvas-error");
+      input.value = "";
+      errorBox.textContent = "";
+      try {
+        await api("/api/calendars/canvas", {
+          method: "POST", body: JSON.stringify({ token })
+        });
+        await refreshCalendar();
+        showToast("Canvas connected. Your calendar is synced.");
+      } catch (error) { errorBox.textContent = error.message; }
+    });
+    document.getElementById("ics-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const input = document.getElementById("ics-url");
+      const url = input.value;
+      const errorBox = document.getElementById("ics-error");
+      const button = event.submitter;
+      errorBox.textContent = "";
+      if (button) button.disabled = true;
+      try {
+        await api("/api/calendars/ics", {
+          method: "POST", body: JSON.stringify({ url })
+        });
+        input.value = "";
+        await refreshCalendar();
+        showToast("Calendar feed connected. Your calendar is synced.");
+      } catch (error) {
+        errorBox.textContent = error.message;
+      } finally {
+        if (button) button.disabled = false;
+      }
+    });
+    for (const provider of ["ics", "outlook", "canvas"]) {
+      document.getElementById(`disconnect-${provider}`).addEventListener("click", async () => {
+        if (!window.confirm(`Disconnect ${providerNames[provider]} and remove its synced events?`)) return;
+        try {
+          await api(`/api/calendars/${provider}`, { method: "DELETE" });
+          if (provider === "outlook") document.getElementById("outlook-flow").hidden = true;
+          await refreshCalendar();
+          showToast(`${providerNames[provider]} disconnected.`);
+        } catch (error) { showToast(error.message); }
+      });
+    }
+    document.getElementById("refresh-calendar").addEventListener("click", () => {
+      refreshCalendar().catch(error => showToast(error.message));
+    });
+
+    document.getElementById("chat-form").addEventListener("submit", event => {
+      event.preventDefault();
+      const input = document.getElementById("question");
+      const question = input.value.trim();
+      if (!question) return;
+      input.value = "";
+      askAssistant(question);
+    });
+    document.querySelectorAll(".suggestion").forEach(button => {
+      button.addEventListener("click", () => askAssistant(button.textContent));
+    });
+
+    const today = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(new Date());
+    document.getElementById("today-label").textContent = today.toUpperCase();
+    refreshTasks().catch(error => showToast(error.message));
+    refreshCalendar().catch(error => {
+      calendarList.textContent = error.message;
+      calendarList.classList.add("form-error");
+    });
+    setInterval(() => {
+      refreshCalendar().catch(error => {
+        calendarList.textContent = error.message;
+        calendarList.classList.add("form-error");
+      });
+    }, 5 * 60 * 1000);
+    api("/api/health").then(status => {
+      const dot = document.getElementById("ollama-dot");
+      const label = document.getElementById("ollama-status");
+      dot.classList.toggle("connected", status.available);
+      label.textContent = status.available ? "Ollama ready" : `Ollama · ${status.model} unavailable`;
+    }).catch(() => {
+      document.getElementById("ollama-status").textContent = "Ollama unavailable";
+    });
+  </script>
+</body>
+</html>

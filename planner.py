@@ -1,0 +1,418 @@
+import json
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+DEFAULT_MODEL = "phi3:latest"
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL)
+DEFAULT_DB_PATH = Path(__file__).with_name("data") / "tasks.sqlite3"
+
+
+class OllamaError(RuntimeError):
+    pass
+
+
+def _connect(db_path=DEFAULT_DB_PATH):
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_database(db_path=DEFAULT_DB_PATH):
+    with closing(_connect(db_path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                due_at TEXT,
+                completed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                provider TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                end_at TEXT,
+                location TEXT,
+                web_url TEXT,
+                PRIMARY KEY (provider, event_id)
+            )
+            """
+        )
+        connection.commit()
+
+
+def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH):
+    if not isinstance(title, str):
+        raise ValueError("A task title is required.")
+    title = title.strip()
+    if not title:
+        raise ValueError("A task title is required.")
+    if len(title) > 200:
+        raise ValueError("Task titles must be 200 characters or fewer.")
+    if due_at is not None and not isinstance(due_at, str):
+        raise ValueError("Enter a valid deadline.")
+    if due_at:
+        try:
+            due_at = datetime.fromisoformat(due_at).isoformat(timespec="minutes")
+        except (TypeError, ValueError) as error:
+            raise ValueError("Enter a valid deadline.") from error
+    else:
+        due_at = None
+
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        cursor = connection.execute(
+            "INSERT INTO tasks (title, due_at, created_at) VALUES (?, ?, ?)",
+            (title, due_at, datetime.now().isoformat(timespec="seconds")),
+        )
+        connection.commit()
+        return get_task(cursor.lastrowid, db_path)
+
+
+def get_task(task_id, db_path=DEFAULT_DB_PATH):
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        row = connection.execute(
+            "SELECT id, title, due_at, completed FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    return _task_dict(row) if row else None
+
+
+def _task_dict(row):
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "due_at": row["due_at"],
+        "completed": bool(row["completed"]),
+    }
+
+
+def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None):
+    """Task lookup tool used to provide live, saved tasks to the assistant."""
+    initialize_database(db_path)
+    current = now or datetime.now()
+    today = datetime.combine(current.date(), time.min)
+    tomorrow = today + timedelta(days=1)
+    next_week = today + timedelta(days=7)
+
+    conditions = ["completed = 0"]
+    parameters = []
+    if scope == "today":
+        conditions.append("(due_at IS NULL OR due_at < ?)")
+        parameters.append(tomorrow.isoformat())
+    elif scope == "upcoming":
+        conditions.append("due_at >= ? AND due_at < ?")
+        parameters.extend((today.isoformat(), next_week.isoformat()))
+    elif scope == "overdue":
+        conditions.append("due_at IS NOT NULL AND due_at < ?")
+        parameters.append(current.isoformat())
+    elif scope != "all":
+        raise ValueError("Unknown task lookup scope.")
+
+    query = (
+        "SELECT id, title, due_at, completed FROM tasks WHERE "
+        + " AND ".join(conditions)
+        + " ORDER BY due_at IS NULL, due_at, id"
+    )
+    with closing(_connect(db_path)) as connection:
+        rows = connection.execute(query, parameters).fetchall()
+    return [_task_dict(row) for row in rows]
+
+
+def list_tasks(db_path=DEFAULT_DB_PATH):
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, title, due_at, completed FROM tasks
+            ORDER BY completed, due_at IS NULL, due_at, id
+            """
+        ).fetchall()
+    return [_task_dict(row) for row in rows]
+
+
+def set_task_completed(task_id, completed, db_path=DEFAULT_DB_PATH):
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        cursor = connection.execute(
+            "UPDATE tasks SET completed = ? WHERE id = ?",
+            (int(completed), task_id),
+        )
+        connection.commit()
+    return get_task(task_id, db_path) if cursor.rowcount else None
+
+
+def delete_task(task_id, db_path=DEFAULT_DB_PATH):
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        cursor = connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        connection.commit()
+    return cursor.rowcount > 0
+
+
+def save_calendar_events(provider, events, db_path=DEFAULT_DB_PATH):
+    if provider not in ("outlook", "canvas", "ics", "demo"):
+        raise ValueError("Unknown calendar provider.")
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        connection.execute("DELETE FROM calendar_events WHERE provider = ?", (provider,))
+        connection.executemany(
+            """
+            INSERT INTO calendar_events
+                (provider, event_id, title, start_at, end_at, location, web_url)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    provider,
+                    str(event["id"]),
+                    event["title"][:300],
+                    event["start_at"],
+                    event.get("end_at"),
+                    (event.get("location") or "")[:300],
+                    event.get("web_url"),
+                )
+                for event in events
+            ],
+        )
+        connection.commit()
+
+
+def get_calendar_events(scope="upcoming", db_path=DEFAULT_DB_PATH, now=None):
+    initialize_database(db_path)
+    current = (now or datetime.now().astimezone()).astimezone()
+    today = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    if scope == "today":
+        start, end = today, today + timedelta(days=1)
+    elif scope in ("upcoming", "all"):
+        start, end = today, today + timedelta(days=7)
+    elif scope == "overdue":
+        return []
+    else:
+        raise ValueError("Unknown calendar lookup scope.")
+
+    start_text = start.astimezone(timezone.utc).isoformat()
+    end_text = end.astimezone(timezone.utc).isoformat()
+    with closing(_connect(db_path)) as connection:
+        rows = connection.execute(
+            """
+            SELECT provider, event_id, title, start_at, end_at, location, web_url
+            FROM calendar_events
+            WHERE start_at >= ? AND start_at < ?
+            ORDER BY start_at, provider
+            """,
+            (start_text, end_text),
+        ).fetchall()
+    return [
+        {
+            "provider": row["provider"],
+            "id": row["event_id"],
+            "title": row["title"],
+            "start_at": row["start_at"],
+            "end_at": row["end_at"],
+            "location": row["location"],
+            "web_url": row["web_url"],
+        }
+        for row in rows
+    ]
+
+
+def _scope_for_question(question):
+    question = question.lower()
+    if "overdue" in question or "late" in question:
+        return "overdue"
+    if "today" in question or "tomorrow" in question or "due today" in question:
+        return "today"
+    upcoming_phrases = ("upcoming", "coming up", "soon", "next week", "this week")
+    if any(phrase in question for phrase in upcoming_phrases):
+        return "upcoming"
+    return "all"
+
+
+def _post_ollama(payload):
+    request = Request(
+        OLLAMA_URL.rstrip("/") + "/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=120) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")
+        raise OllamaError("Ollama returned an error: " + detail[:400]) from error
+    except (URLError, TimeoutError) as error:
+        raise OllamaError(
+            "Can't reach Ollama. Start Ollama and make sure the selected model "
+            f"({MODEL}) is installed."
+        ) from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise OllamaError("Ollama returned an invalid response.") from error
+
+    message = result.get("message", {})
+    content = message.get("content", "").strip()
+    if not content:
+        raise OllamaError("Ollama returned an empty answer.")
+    return content
+
+
+def _empty_task_answer(scope):
+    answers = {
+        "today": "There are no tasks or calendar events scheduled for today.",
+        "upcoming": "There are no tasks or calendar events in the next seven days.",
+        "overdue": "You have no overdue tasks.",
+        "all": "You don't have any open tasks saved yet. Add one and I'll help you choose where to start.",
+    }
+    return answers[scope]
+
+
+def check_ollama():
+    request = Request(OLLAMA_URL.rstrip("/") + "/api/tags")
+    try:
+        with urlopen(request, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, UnicodeDecodeError, json.JSONDecodeError):
+        return {"available": False, "model": MODEL}
+    installed = [model.get("name") for model in data.get("models", [])]
+    return {"available": MODEL in installed, "model": MODEL}
+
+
+def _local_naive(value):
+    """Parse an ISO date/time and return it as naive local time."""
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def _plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _day_phrase(day, today):
+    """'today', 'tomorrow', 'yesterday' or e.g. 'Tue 15 Dec'."""
+    offset = (day - today).days
+    if offset == 0:
+        return "today"
+    if offset == 1:
+        return "tomorrow"
+    if offset == -1:
+        return "yesterday"
+    return f"{day:%a} {day.day} {day:%b}"
+
+
+def describe_deadline(due_at, now):
+    """Turn a stored deadline into plain words relative to `now`, so the model
+    never has to do date arithmetic itself (small local models get it wrong)."""
+    if not due_at:
+        return "no deadline"
+    due = _local_naive(due_at)
+    when = f"{_day_phrase(due.date(), now.date())} at {due:%H:%M}"
+    if due < now:
+        days_late = (now.date() - due.date()).days
+        if days_late == 0:
+            hours_late = int((now - due).total_seconds() // 3600)
+            late = _plural(hours_late, "hour") if hours_late else "less than an hour"
+        else:
+            late = _plural(days_late, "day")
+        return f"OVERDUE by {late} (was due {when})"
+    days_left = (due.date() - now.date()).days
+    if days_left == 0:
+        hours_left = int((due - now).total_seconds() // 3600)
+        left = f"in {_plural(hours_left, 'hour')}" if hours_left else "in less than an hour"
+        return f"due today at {due:%H:%M} ({left})"
+    if days_left == 1:
+        return f"due tomorrow at {due:%H:%M}"
+    return f"due in {days_left} days ({when})"
+
+
+def describe_event(event, now):
+    """Describe a calendar event's time in plain words relative to `now`."""
+    start = _local_naive(event["start_at"])
+    end = _local_naive(event["end_at"]) if event.get("end_at") else None
+    text = f"{_day_phrase(start.date(), now.date())} {start:%H:%M}"
+    if end:
+        text += f"–{end:%H:%M}"
+    if end and start <= now < end:
+        text += " (happening now)"
+    elif (end or start) <= now:
+        text += " (already over)"
+    return text
+
+
+def build_planning_context(tasks, events, now):
+    """Plain-text task and calendar lines with pre-computed date labels."""
+    task_lines = [
+        f"- {task['title']}: {describe_deadline(task['due_at'], now)}"
+        for task in tasks
+    ] or ["- (no open tasks match this question)"]
+    event_lines = []
+    for event in events:
+        line = f"- {describe_event(event, now)}: {event['title']}"
+        if event.get("location"):
+            line += f" ({event['location']})"
+        event_lines.append(line)
+    if not event_lines:
+        event_lines = ["- (no calendar events in this period)"]
+    return (
+        "OPEN TASKS (most urgent first):\n"
+        + "\n".join(task_lines)
+        + "\n\nCALENDAR (fixed commitments, not tasks):\n"
+        + "\n".join(event_lines)
+    )
+
+
+def answer_question(question, db_path=DEFAULT_DB_PATH, now=None):
+    scope = _scope_for_question(question)
+    tasks = get_saved_tasks(scope, db_path)
+    events = get_calendar_events(scope, db_path)
+    if not tasks and not events:
+        return _empty_task_answer(scope)
+
+    now = now or datetime.now()
+    context = build_planning_context(tasks, events, now)
+    system_prompt = (
+        "You are a concise, supportive daily-planning assistant. "
+        f"It is now {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}.\n\n"
+        f"The user's saved tasks (lookup scope '{scope}') and connected "
+        "calendars contain exactly this:\n\n"
+        f"{context}\n\n"
+        "Rules:\n"
+        "- Use only the tasks and events listed above. Never invent tasks, "
+        "events or deadlines.\n"
+        "- The deadline wording above is already correct. Copy it as written "
+        "(e.g. 'OVERDUE by 1 day', 'due tomorrow at 10:00'). Do not work out "
+        "dates or weekdays yourself.\n"
+        "- OVERDUE tasks are the most urgent; mention them first.\n"
+        "- Calendar items are commitments, not tasks to complete.\n"
+        "- Give a short, clear overview in a few sentences and, when it fits "
+        "the question, recommend one task to start with and why."
+    )
+    return _post_ollama(
+        {
+            "model": MODEL,
+            "stream": False,
+            "options": {"temperature": 0.2},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question.strip()},
+            ],
+        }
+    )
