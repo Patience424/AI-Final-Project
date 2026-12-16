@@ -142,6 +142,40 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(_answer(events), "One task is overdue.")
         self.assertNotIn("list_tasks", _answer(events))
 
+    def test_task_the_user_did_not_name_is_not_deleted(self):
+        # Reproduces qwen2.5:7b in the model comparison: asked to delete the
+        # dentist task, it deleted the "most urgent" task instead.
+        planner.create_task("Book a dentist appointment", None, self.db_path)
+        client = FakeClient(
+            [_chunk(tool_calls=[("delete_task", {"task_id": 1, "task_title": "Submit report"})])],
+            [_chunk(tool_calls=[("delete_task", {"task_id": 2, "task_title": "Book a dentist appointment"})])],
+            [_chunk("Deleted the dentist task.")],
+        )
+        events = _run(client, "Delete my dentist task", self.db_path)
+        titles = [t["title"] for t in planner.list_tasks(self.db_path)]
+        self.assertEqual(titles, ["Submit report"])
+        first_result = client.calls[1]["messages"][3]["content"]
+        self.assertIn("didn't ask about task #1", first_result)
+        self.assertEqual(_answer(events), "Deleted the dentist task.")
+
+    def test_follow_up_can_refer_to_a_task_from_history(self):
+        history = [
+            {"role": "user", "content": "Which task is about the report?"},
+            {"role": "assistant", "content": "That's #1 Submit report, overdue by 1 day."},
+        ]
+        client = FakeClient(
+            [_chunk(tool_calls=[("complete_task", {"task_id": 1, "task_title": "Submit report"})])],
+            [_chunk("Done!")],
+        )
+        _run(client, "Mark it as done", self.db_path, history)
+        self.assertTrue(planner.list_tasks(self.db_path)[0]["completed"])
+
+    def test_model_without_tools_does_not_pretend_to_change_tasks(self):
+        client = FakeClient(error=ollama.ResponseError("test does not support tools", 400))
+        events = _run(client, "Delete my dentist task", self.db_path)
+        self.assertIn("can't add, change, complete or delete", _answer(events))
+        self.assertEqual(len(planner.list_tasks(self.db_path)), 1)
+
     def test_announced_but_missing_tool_call_is_nudged(self):
         # Reproduces a real reply: the model described the call instead of making it.
         client = FakeClient(

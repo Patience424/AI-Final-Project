@@ -8,13 +8,13 @@ for what to start next.
 
 - Python 3.10 or newer
 - Ollama installed and running
-- A local Ollama model (defaults to `phi3:latest`)
+- A local Ollama model with tool calling (defaults to `qwen2.5:3b`)
 - For Outlook sign-in, the packages in `requirements.txt`
 
 Pull the default model if needed:
 
 ```powershell
-ollama pull phi3
+ollama pull qwen2.5:3b
 ```
 
 ## Run
@@ -36,12 +36,32 @@ again with `python seed_data.py --clear`; your own tasks are not touched.
 To select another model, set `OLLAMA_MODEL` before starting the app:
 
 ```powershell
-$env:OLLAMA_MODEL = "llama3.1"
+$env:OLLAMA_MODEL = "qwen2.5:7b"
 python app.py
 ```
 
 To change the Ollama API address, set `OLLAMA_URL` (defaults to
 `http://127.0.0.1:11434`).
+
+## Model choice
+
+`python compare_models.py` runs seven test prompts (reading tasks, overdue,
+calendar, adding, completing and deleting a task) through the real Daybook
+agent against every installed model, each on a fresh copy of the sample data,
+and writes the results to [model_comparison.md](model_comparison.md).
+
+| Model | Correct tool | Correct result | Avg. answer time (CPU only) |
+|---|---|---|---|
+| `qwen2.5:3b` | 6/7 | 6/7 | 66 s |
+| `qwen2.5:7b` | 7/7 | 4/7 | 135 s |
+| `phi3` | no tool support | 3/7 | 101 s |
+
+`qwen2.5:3b` is the default: it was the most accurate and about twice as fast
+as `qwen2.5:7b` on this computer, which has no GPU for Ollama. `qwen2.5:7b`
+once deleted an unrelated "most urgent" task when asked to delete a specific
+one; Daybook now blocks that in Python (a changing tool may only touch a task
+the user named). `phi3` can't call tools at all, so Daybook falls back to
+read-only answers for it.
 
 ## Connect calendars
 

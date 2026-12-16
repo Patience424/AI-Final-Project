@@ -169,11 +169,27 @@ def _words(text):
     }
 
 
-def _confirmed_task(arguments, db_path):
-    """Load the task by ID and check that the title the model gave matches it.
+def _stems(text):
+    """Words with a plural 's' removed, so 'bills' matches 'bill'."""
+    return {w[:-1] if w.endswith("s") and len(w) > 4 else w for w in _words(text)}
 
-    Small models sometimes guess an ID (e.g. on a follow-up like "delete it").
-    Refusing a mismatch stops them from changing or deleting the wrong task.
+
+def _mentioned(task, request_text):
+    """Does the user's request (or the recent conversation) refer to this task,
+    by its number or by a word from its title?"""
+    if re.search(rf"#\s*{task['id']}\b", request_text):
+        return True
+    return bool(_stems(task["title"]) & _stems(request_text))
+
+
+def _confirmed_task(arguments, db_path, request_text=None):
+    """Load the task by ID and make sure it is the task the user means.
+
+    Two checks, both in Python so they don't depend on the model:
+    1. The title the model gives must match the ID (models sometimes guess IDs).
+    2. The user's request or the recent conversation must refer to the task
+       (a model once deleted an unrelated "most urgent" task when asked to
+       delete the dentist task).
     """
     task_id = _int_arg(arguments, "task_id")
     task = planner.get_task(task_id, db_path)
@@ -195,6 +211,12 @@ def _confirmed_task(arguments, db_path):
             f"task #{task_id} is '{actual}', not '{given.strip()}'. Nothing was "
             "changed. Call list_tasks to find the right ID."
         )
+    if request_text is not None and not _mentioned(task, request_text):
+        raise ValueError(
+            f"the user didn't ask about task #{task_id} '{actual}'. Nothing was "
+            "changed. Only change the task the user named; if it's unclear which "
+            "task they mean, ask them."
+        )
     return task
 
 
@@ -212,7 +234,7 @@ def _duration(minutes):
     return f"{hours} h" if hours else f"{rest} min"
 
 
-def tool_list_tasks(arguments, db_path, now):
+def tool_list_tasks(arguments, db_path, now, request_text=None):
     scope = arguments.get("scope") or "all"
     if scope not in ("today", "upcoming", "overdue", "all"):
         return "Error: scope must be one of today, upcoming, overdue, all."
@@ -228,7 +250,7 @@ def tool_list_tasks(arguments, db_path, now):
     return f"Open tasks ({scope}), most urgent first:\n" + "\n".join(lines)
 
 
-def tool_list_calendar_events(arguments, db_path, now):
+def tool_list_calendar_events(arguments, db_path, now, request_text=None):
     scope = arguments.get("scope") or "upcoming"
     if scope not in ("today", "upcoming"):
         scope = "upcoming"
@@ -244,7 +266,7 @@ def tool_list_calendar_events(arguments, db_path, now):
     return f"Calendar events ({scope}):\n" + "\n".join(lines)
 
 
-def tool_add_task(arguments, db_path, now):
+def tool_add_task(arguments, db_path, now, request_text=None):
     title = arguments.get("title")
     if not isinstance(title, str) or not title.strip():
         return "Error: a task title is required."
@@ -256,16 +278,16 @@ def tool_add_task(arguments, db_path, now):
     return f"Added task {_task_line(task, now)}"
 
 
-def tool_complete_task(arguments, db_path, now):
-    task_id = _confirmed_task(arguments, db_path)["id"]
+def tool_complete_task(arguments, db_path, now, request_text=None):
+    task_id = _confirmed_task(arguments, db_path, request_text)["id"]
     task = planner.set_task_completed(task_id, True, db_path)
     if task is None:
         return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
     return f"Marked task #{task_id} '{task['title']}' as done."
 
 
-def tool_update_task(arguments, db_path, now):
-    task_id = _confirmed_task(arguments, db_path)["id"]
+def tool_update_task(arguments, db_path, now, request_text=None):
+    task_id = _confirmed_task(arguments, db_path, request_text)["id"]
     deadline = arguments.get("deadline")
     due_at = planner.parse_deadline(deadline, now) if deadline else None
     task = planner.update_task(
@@ -281,8 +303,8 @@ def tool_update_task(arguments, db_path, now):
     return f"Updated task {_task_line(task, now)}"
 
 
-def tool_delete_task(arguments, db_path, now):
-    task = _confirmed_task(arguments, db_path)
+def tool_delete_task(arguments, db_path, now, request_text=None):
+    task = _confirmed_task(arguments, db_path, request_text)
     task_id = task["id"]
     if not planner.delete_task(task_id, db_path):
         return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
@@ -299,7 +321,7 @@ TOOL_FUNCTIONS = {
 }
 
 
-def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None):
+def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None, request_text=None):
     """Run one tool call safely and return its text result."""
     now = now or datetime.now()
     function = TOOL_FUNCTIONS.get(name)
@@ -315,7 +337,7 @@ def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None):
     if not isinstance(arguments, dict):
         return "Error: the tool arguments must be a JSON object."
     try:
-        return function(arguments, db_path, now)
+        return function(arguments, db_path, now, request_text)
     except ValueError as error:
         return f"Error: {error}"
     except Exception as error:  # last line of defence: the demo must not crash
@@ -448,6 +470,12 @@ def _stream_round(client, model, messages, use_tools):
     yield ("message", content, tool_calls)
 
 
+_CHANGE_REQUEST = re.compile(
+    r"\b(add|create|new|delete|remove|complete|mark|done|finish(ed)?|update|change|"
+    r"rename|move|reschedule|postpone)\b",
+    re.IGNORECASE,
+)
+
 NUDGE = (
     "You described a tool call but didn't make it. Call the tool now using the "
     "tool-calling function, then answer my question from its result."
@@ -506,6 +534,9 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     messages = [{"role": "system", "content": build_system_prompt(now)}]
     messages += trim_history(history)
     messages.append({"role": "user", "content": question.strip()})
+    # What the user said (plus the recent conversation, for "delete it"):
+    # changing tools may only touch tasks mentioned here.
+    request_text = " ".join([m["content"] for m in trim_history(history)] + [question])
 
     try:
         client = client or _client()
@@ -548,7 +579,7 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
             used_tool = True
             for call in tool_calls:
                 yield {"type": "status", "text": TOOL_STATUS.get(call["name"], "Working…")}
-                result = execute_tool(call["name"], call["arguments"], db_path, now)
+                result = execute_tool(call["name"], call["arguments"], db_path, now, request_text)
                 if call["name"] in CHANGING_TOOLS and not result.startswith("Error"):
                     yield {"type": "tasks_changed"}
                 messages.append({"role": "tool", "content": result, "tool_name": call["name"]})
@@ -564,6 +595,15 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     except ToolsNotSupported:
         # Fallback for models without tool calling (e.g. phi3): the older
         # pre-loaded-context answer still works.
+        if _CHANGE_REQUEST.search(question):
+            # Without tools nothing can be changed; don't let the model pretend it did.
+            yield {"type": "token", "text": (
+                f"The model {model} can't use tools, so I can't add, change, complete "
+                "or delete tasks with it. You can do that in the task list or the week "
+                "plan, or switch to a model with tool support such as qwen2.5:3b."
+            )}
+            yield {"type": "done"}
+            return
         yield {"type": "status", "text": f"{model} can't use tools; answering from your saved tasks…"}
         try:
             yield {"type": "token", "text": planner.answer_question(question, db_path, now=now, model=model)}

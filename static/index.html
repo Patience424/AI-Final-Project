@@ -1256,6 +1256,11 @@
     });
 
     const chatHistory = [];
+
+    // Small models sometimes leak their internal tool markup into the answer.
+    function cleanAnswer(text) {
+      return text.replace(/<\/?(tool_response|tool_call|tools?)>/g, "").trim();
+    }
     let asking = false;
 
     async function askAssistant(question) {
@@ -1287,7 +1292,7 @@
           } else if (event.type === "token") {
             answer += event.text;
             pending.classList.remove("pending");
-            pending.textContent = answer;
+            pending.textContent = cleanAnswer(answer);
             pending.scrollIntoView({ block: "nearest" });
           } else if (event.type === "reset") {
             answer = "";
@@ -1312,7 +1317,7 @@
         }
         if (buffer.trim()) handle(JSON.parse(buffer));
         if (!answer && !failed) throw new Error("The assistant stopped before answering. Please try again.");
-        if (answer) chatHistory.push({ role: "user", content: question }, { role: "assistant", content: answer });
+        if (answer) chatHistory.push({ role: "user", content: question }, { role: "assistant", content: cleanAnswer(answer) });
       } catch (error) {
         pending.classList.remove("pending");
         pending.textContent = error.message === "Failed to fetch"

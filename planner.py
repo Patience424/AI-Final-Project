@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 
 # The one place to choose the model (or set the OLLAMA_MODEL environment variable).
-DEFAULT_MODEL = "qwen2.5:7b"
+DEFAULT_MODEL = "qwen2.5:3b"  # chosen with compare_models.py, see model_comparison.md
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL)
 DEFAULT_DB_PATH = Path(__file__).with_name("data") / "tasks.sqlite3"
