@@ -21,6 +21,7 @@ placed first, exactly where they were put; the rest is planned around them.
 from datetime import datetime, time, timedelta
 
 import planner
+import priority
 from planner import DEFAULT_DB_PATH
 
 DEFAULT_ESTIMATE = 60      # minutes, used when a task has no estimate yet
@@ -57,15 +58,20 @@ def _minutes(start, end):
 
 def _priority_key(task, now):
     """Order: 0) due within the next 2 days (can still be done in time),
-    1) already overdue, 2) later deadlines, 3) no deadline."""
+    1) already overdue, 2) later deadlines, 3) no deadline.
+
+    Groups with upcoming deadlines go earliest deadline first (that order meets
+    the most deadlines); the priority score breaks ties. Overdue and no-deadline
+    tasks have no useful deadline order, so they go by priority score."""
+    score = -priority.priority_for(task, now)["score"]
     due = planner._local_naive(task["due_at"]) if task["due_at"] else None
     if due is None:
-        return (3, datetime.max, task["id"])
+        return (3, score, datetime.max, task["id"])
     if due < now:
-        return (1, due, task["id"])
+        return (1, score, due, task["id"])
     if due.date() <= now.date() + timedelta(days=SAVE_FIRST_DAYS):
-        return (0, due, task["id"])
-    return (2, due, task["id"])
+        return (0, due, score, task["id"])
+    return (2, due, score, task["id"])
 
 
 def _is_all_day(start, end):
@@ -243,6 +249,7 @@ def _block(task, start, end, part, parts, overdue, pinned=False):
         "estimated_minutes": task["estimated_minutes"],
         "due_at": task["due_at"],
         "planned_at": task.get("planned_at"),
+        "priority": priority.priority_for(task)["level"],
     }
 
 

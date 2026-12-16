@@ -57,6 +57,42 @@ and under **🔔 Reminders** in Daybook. Use **Send test notification** there
 to check that Windows notifications work (Windows *Focus*/*Do not disturb*
 can hide them; they still appear in Daybook).
 
+## Priority and effort estimates
+
+The work is split between the AI and Python on purpose:
+
+- **The AI estimates.** When you add a task without a time estimate, the local
+  model is asked in the background (one task at a time, the page never waits)
+  for JSON: `estimated_minutes`, `importance` (1 optional … 5 critical) and a
+  one-sentence `reason`. Python validates and clamps the reply (5–1440 min,
+  1–5) and retries once. If Ollama is unavailable or answers with nonsense, a
+  keyword guess is used instead and labelled *rough guess*. Add details to a
+  task (e.g. "10 pages, graded") to get a better estimate.
+- **Python decides the priority** with a transparent score from 0 to 100:
+
+  | Part | Points |
+  |---|---|
+  | Urgency, from the *slack* (time left minus time the task takes) | overdue or no time left 60 · < 1 day 50 · < 2 days 40 · < 3 days 30 · < 1 week 20 · later 10 · no deadline 5 |
+  | Importance | (importance − 1) × 7.5, so 0–30 (unknown counts as 3) |
+  | Short tasks | ≤ 30 min +10 (quick win) · ≤ 2 h +5 |
+
+  70+ is **High**, 40–69 **Medium**, below 40 **Low**. Every point is listed
+  as a reason (hover the priority chip, or open the task), and the highest
+  priority open task is marked **★ Start here**.
+- **You stay in control.** Change the time, importance or priority of any
+  task (click its title). Values you set are marked as yours and automatic
+  estimates never overwrite them; **Estimate with AI** in the task dialog asks
+  for a fresh estimate on request. A priority you set wins over the score.
+  **✳ Estimate with AI** above the list estimates every task that has no AI or
+  user values yet (e.g. sample data).
+
+The assistant uses the same scores: `list_tasks` returns tasks highest
+priority first with their reasons, so "Help me pick a task" recommends the
+same task as the list. It can also `estimate_task` and set importance or
+priority with `update_task` when you ask. The week plan keeps earliest
+deadline first (that meets the most deadlines), and uses the score to break
+ties and to order overdue and no-deadline tasks.
+
 ## Model choice
 
 `python compare_models.py` runs seven test prompts (reading tasks, overdue,

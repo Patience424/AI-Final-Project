@@ -12,6 +12,7 @@ import re
 from datetime import datetime, timedelta
 
 import planner
+import priority
 from planner import DEFAULT_DB_PATH, MODEL, OLLAMA_URL, OllamaError
 
 MAX_TOOL_ROUNDS = 6
@@ -117,6 +118,28 @@ TOOLS = [
                 "type": "boolean",
                 "description": "Set true to remove the task's deadline.",
             },
+            "importance": {
+                "type": "integer",
+                "description": "Optional. How important the task is: 1 optional, 2 minor, "
+                "3 normal, 4 important, 5 critical.",
+            },
+            "priority": {
+                "type": "string",
+                "enum": ["high", "medium", "low", "auto"],
+                "description": "Optional. Only when the user explicitly sets the priority. "
+                "'auto' lets Daybook calculate it again.",
+            },
+        },
+        ["task_id", "task_title"],
+    ),
+    _tool(
+        "estimate_task",
+        "Ask for a fresh AI estimate of how long a task takes and how important it is. "
+        "Only call this when the user asks to estimate a task. Use the task ID and "
+        "current title from list_tasks.",
+        {
+            "task_id": {"type": "integer", "description": "ID of the task."},
+            "task_title": {"type": "string", "description": CONFIRM_HELP},
         },
         ["task_id", "task_title"],
     ),
@@ -139,8 +162,9 @@ TOOL_STATUS = {
     "complete_task": "Marking the task done…",
     "update_task": "Updating the task…",
     "delete_task": "Deleting the task…",
+    "estimate_task": "Estimating the task…",
 }
-CHANGING_TOOLS = {"add_task", "complete_task", "update_task", "delete_task"}
+CHANGING_TOOLS = {"add_task", "complete_task", "update_task", "delete_task", "estimate_task"}
 
 
 # --------------------------------------------------------------------------
@@ -220,10 +244,14 @@ def _confirmed_task(arguments, db_path, request_text=None):
     return task
 
 
-def _task_line(task, now):
+def _task_line(task, now, with_priority=True):
     line = f"#{task['id']} {task['title']}: {planner.describe_deadline(task['due_at'], now)}"
     if task.get("estimated_minutes"):
         line += f" (takes about {_duration(task['estimated_minutes'])})"
+    if with_priority and not task.get("completed"):
+        info = priority.priority_for(task, now)
+        reasons = "; ".join(info["reasons"])
+        line += f" [priority {info['level']}, score {info['score']}: {reasons}]"
     return line
 
 
@@ -246,8 +274,12 @@ def tool_list_tasks(arguments, db_path, now, request_text=None):
     tasks = planner.get_saved_tasks(scope, db_path, now, days=days)
     if not tasks:
         return f"No open tasks for scope '{scope}'."
+    tasks = sorted(tasks, key=lambda task: priority.sort_key(task, now))
     lines = [_task_line(task, now) for task in tasks]
-    return f"Open tasks ({scope}), most urgent first:\n" + "\n".join(lines)
+    return (
+        f"Open tasks ({scope}), highest priority first. The first one is the "
+        "recommended task to start with:\n" + "\n".join(lines)
+    )
 
 
 def tool_list_calendar_events(arguments, db_path, now, request_text=None):
@@ -275,7 +307,10 @@ def tool_add_task(arguments, db_path, now, request_text=None):
     task = planner.create_task(
         title, due_at, db_path, estimated_minutes=arguments.get("estimated_minutes")
     )
-    return f"Added task {_task_line(task, now)}"
+    line = f"Added task {_task_line(task, now, with_priority=False)}"
+    if priority.queue_estimate(task["id"]):
+        line += ". Daybook is estimating its effort and priority in the background."
+    return line
 
 
 def tool_complete_task(arguments, db_path, now, request_text=None):
@@ -298,9 +333,29 @@ def tool_update_task(arguments, db_path, now, request_text=None):
         db_path=db_path,
         estimated_minutes=arguments.get("estimated_minutes") or None,
     )
+    if task is not None and (arguments.get("importance") or arguments.get("priority")):
+        level = arguments.get("priority")
+        task = planner.set_task_details(
+            task_id,
+            importance=arguments.get("importance") or None,
+            priority_override=("" if level == "auto" else level) if level else None,
+            db_path=db_path,
+        )
     if task is None:
         return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
     return f"Updated task {_task_line(task, now)}"
+
+
+def tool_estimate_task(arguments, db_path, now, request_text=None):
+    task_id = _confirmed_task(arguments, db_path, request_text)["id"]
+    task = priority.estimate_task(task_id, db_path, overwrite=True)
+    if task is None:
+        return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
+    source = "AI estimate" if task["estimate_source"] == "ai" else "rough guess (the AI estimate failed)"
+    return (
+        f"Estimated task {_task_line(task, now)}. Importance {task['importance']}/5. "
+        f"{source}: {task['ai_reason']}"
+    )
 
 
 def tool_delete_task(arguments, db_path, now, request_text=None):
@@ -318,6 +373,7 @@ TOOL_FUNCTIONS = {
     "complete_task": tool_complete_task,
     "update_task": tool_update_task,
     "delete_task": tool_delete_task,
+    "estimate_task": tool_estimate_task,
 }
 
 
@@ -366,8 +422,10 @@ def build_system_prompt(now):
         "day', 'due tomorrow at 10:00'). Repeat that wording; don't recalculate dates.\n"
         "- OVERDUE tasks are the most urgent. Calendar events are fixed commitments, "
         "not tasks.\n"
-        "- When asked what to start with, pick ONE task and explain why in one or "
-        "two sentences.\n"
+        "- Each task has a priority (high/medium/low) and a score calculated by "
+        "Daybook from its deadline, effort and importance. When asked what to start "
+        "with, call list_tasks with scope 'all', recommend the FIRST task it lists, "
+        "and explain why using its priority reasons in one or two sentences.\n"
         "- Only add, change, complete or delete tasks when the user asks you to. "
         "Before changing one, call list_tasks in this turn to get its exact ID and "
         "title; never guess an ID. Confirm what you changed.\n"

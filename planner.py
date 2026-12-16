@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -28,8 +29,32 @@ def _connect(db_path=DEFAULT_DB_PATH):
     return connection
 
 
+# Columns for effort/priority estimates. *_source says who set a value:
+# "user" (never overwritten by the AI), "ai", "guess" (AI unavailable:
+# keyword guess) or "sample" (sample data).
+NEW_TASK_COLUMNS = [
+    ("description", "TEXT"),
+    ("importance", "INTEGER"),          # 1 (optional) .. 5 (critical)
+    ("estimate_source", "TEXT"),
+    ("importance_source", "TEXT"),
+    ("priority_override", "TEXT"),      # "high" / "medium" / "low" set by the user
+    ("ai_reason", "TEXT"),              # the AI's one-sentence explanation
+    ("estimate_status", "TEXT"),        # "pending" while the AI is estimating
+]
+TASK_COLUMNS = (
+    "id, title, due_at, completed, estimated_minutes, planned_at, "
+    + ", ".join(name for name, _ in NEW_TASK_COLUMNS)
+)
+PRIORITY_LEVELS = ("high", "medium", "low")
+
+
+_init_lock = threading.Lock()
+
+
 def initialize_database(db_path=DEFAULT_DB_PATH):
-    with closing(_connect(db_path)) as connection:
+    # Background threads (reminders, estimates) start together; the lock stops
+    # two of them adding the same new column at once.
+    with _init_lock, closing(_connect(db_path)) as connection:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS tasks (
@@ -62,6 +87,14 @@ def initialize_database(db_path=DEFAULT_DB_PATH):
         if "planned_at" not in columns:
             # When the user pinned the task in the week plan (local time).
             connection.execute("ALTER TABLE tasks ADD COLUMN planned_at TEXT")
+        for name, kind in NEW_TASK_COLUMNS:
+            if name not in columns:
+                try:
+                    connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
+                except sqlite3.OperationalError as error:
+                    # Another process (e.g. seed_data.py) added it first.
+                    if "duplicate column" not in str(error):
+                        raise
         connection.commit()
 
 
@@ -93,7 +126,8 @@ def validate_estimate(minutes):
     return minutes
 
 
-def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH, estimated_minutes=None):
+def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH, estimated_minutes=None,
+                description=None, estimate_source="user"):
     if not isinstance(title, str):
         raise ValueError("A task title is required.")
     title = title.strip()
@@ -111,12 +145,18 @@ def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH, estimated_minutes=N
     else:
         due_at = None
     estimated_minutes = validate_estimate(estimated_minutes)
+    if description is not None:
+        if not isinstance(description, str) or len(description) > 2000:
+            raise ValueError("Descriptions must be text of 2,000 characters or fewer.")
+        description = description.strip() or None
 
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         cursor = connection.execute(
-            "INSERT INTO tasks (title, due_at, created_at, estimated_minutes) VALUES (?, ?, ?, ?)",
-            (title, due_at, datetime.now().isoformat(timespec="seconds"), estimated_minutes),
+            "INSERT INTO tasks (title, due_at, created_at, estimated_minutes, estimate_source, description) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (title, due_at, datetime.now().isoformat(timespec="seconds"), estimated_minutes,
+             estimate_source if estimated_minutes is not None else None, description),
         )
         connection.commit()
         return get_task(cursor.lastrowid, db_path)
@@ -126,7 +166,7 @@ def get_task(task_id, db_path=DEFAULT_DB_PATH):
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         row = connection.execute(
-            "SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks WHERE id = ?",
+            "SELECT " + TASK_COLUMNS + " FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     return _task_dict(row) if row else None
@@ -140,7 +180,61 @@ def _task_dict(row):
         "completed": bool(row["completed"]),
         "estimated_minutes": row["estimated_minutes"],
         "planned_at": row["planned_at"],
+        **{name: row[name] for name, _ in NEW_TASK_COLUMNS},
     }
+
+
+def validate_importance(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Importance must be a number from 1 to 5.")
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("Importance must be a number from 1 to 5.") from None
+    if not 1 <= value <= 5:
+        raise ValueError("Importance must be a number from 1 to 5.")
+    return value
+
+
+def set_task_fields(task_id, fields, db_path=DEFAULT_DB_PATH):
+    """Low-level update of the estimate/priority columns (already validated)."""
+    allowed = {name for name, _ in NEW_TASK_COLUMNS} | {"estimated_minutes"}
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(f"Unknown task fields: {', '.join(sorted(unknown))}")
+    if not fields:
+        return get_task(task_id, db_path)
+    assignments = ", ".join(f"{name} = ?" for name in fields)
+    with closing(_connect(db_path)) as connection:
+        connection.execute(
+            f"UPDATE tasks SET {assignments} WHERE id = ?", (*fields.values(), task_id)
+        )
+        connection.commit()
+    return get_task(task_id, db_path)
+
+
+def set_task_details(task_id, description=None, importance=None, priority_override=None,
+                     db_path=DEFAULT_DB_PATH):
+    """Changes the user makes: description, importance (1-5) and a priority
+    override ("high"/"medium"/"low", or "" for automatic). None = unchanged."""
+    if get_task(task_id, db_path) is None:
+        return None
+    fields = {}
+    if description is not None:
+        if not isinstance(description, str) or len(description) > 2000:
+            raise ValueError("Descriptions must be text of 2,000 characters or fewer.")
+        fields["description"] = description.strip() or None
+    if importance is not None:
+        fields["importance"] = validate_importance(importance)
+        fields["importance_source"] = "user" if fields["importance"] else None
+    if priority_override is not None:
+        level = str(priority_override).strip().lower()
+        if level not in PRIORITY_LEVELS + ("", "auto"):
+            raise ValueError("Priority must be high, medium, low or automatic.")
+        fields["priority_override"] = level if level in PRIORITY_LEVELS else None
+    return set_task_fields(task_id, fields, db_path)
 
 
 def update_task(
@@ -162,7 +256,8 @@ def update_task(
         task["planned_at"] = None
     elif planned_at is not None:
         task["planned_at"] = _local_iso(planned_at, "planned time")
-    if estimated_minutes is not None:
+    user_estimate = estimated_minutes is not None
+    if user_estimate:
         task["estimated_minutes"] = validate_estimate(estimated_minutes)
     if title is not None:
         if not isinstance(title, str) or not title.strip():
@@ -182,6 +277,8 @@ def update_task(
             "UPDATE tasks SET title = ?, due_at = ?, estimated_minutes = ?, planned_at = ? WHERE id = ?",
             (task["title"], task["due_at"], task["estimated_minutes"], task["planned_at"], task_id),
         )
+        if user_estimate:
+            connection.execute("UPDATE tasks SET estimate_source = 'user' WHERE id = ?", (task_id,))
         connection.commit()
     return get_task(task_id, db_path)
 
@@ -368,7 +465,7 @@ def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None, days=7):
         raise ValueError("Unknown task lookup scope.")
 
     query = (
-        "SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks WHERE "
+        "SELECT " + TASK_COLUMNS + " FROM tasks WHERE "
         + " AND ".join(conditions)
         + " ORDER BY due_at IS NULL, due_at, id"
     )
@@ -381,10 +478,8 @@ def list_tasks(db_path=DEFAULT_DB_PATH):
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         rows = connection.execute(
-            """
-            SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks
-            ORDER BY completed, due_at IS NULL, due_at, id
-            """
+            "SELECT " + TASK_COLUMNS + " FROM tasks "
+            "ORDER BY completed, due_at IS NULL, due_at, id"
         ).fetchall()
     return [_task_dict(row) for row in rows]
 

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 from agent import run_agent
 from scheduler import build_week_plan
 import notifications
+import priority
 from planner import (
     DEFAULT_DB_PATH,
     MODEL,
@@ -23,6 +24,7 @@ from planner import (
     update_task,
     list_tasks,
     set_task_completed,
+    set_task_details,
 )
 from calendar_integrations import (
     CalendarIntegrationError,
@@ -57,6 +59,13 @@ def _sync_calendars_if_stale(db_path):
         sync_calendars(db_path)
     except CalendarIntegrationError as error:
         print("Calendar sync before chat failed:", error)
+
+
+def _tasks_payload(db_path):
+    """All tasks with their priority, plus the open task to start with."""
+    tasks = [priority.with_priority(task) for task in list_tasks(db_path)]
+    best = priority.recommend(tasks)
+    return {"tasks": tasks, "recommended_id": best["id"] if best else None}
 
 
 class PlannerHandler(BaseHTTPRequestHandler):
@@ -120,7 +129,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(page)
         elif path == "/api/tasks":
-            self._send_json({"tasks": list_tasks(self.db_path)})
+            self._send_json(_tasks_payload(self.db_path))
         elif path == "/api/notifications":
             query = parse_qs(urlparse(self.path).query)
             try:
@@ -160,10 +169,35 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     data.get("due_at"),
                     self.db_path,
                     estimated_minutes=data.get("estimated_minutes"),
+                    description=data.get("description"),
                 )
                 if task and data.get("planned_at"):
                     task = update_task(task["id"], planned_at=data["planned_at"], db_path=self.db_path)
-                self._send_json({"task": task}, 201)
+                if task and (data.get("importance") or data.get("priority")):
+                    task = set_task_details(
+                        task["id"],
+                        importance=data.get("importance"),
+                        priority_override=data.get("priority"),
+                        db_path=self.db_path,
+                    )
+                if task and priority.needs_estimate(task) and priority.queue_estimate(task["id"]):
+                    task = get_task(task["id"], self.db_path)
+                self._send_json({"task": priority.with_priority(task)}, 201)
+            elif path == "/api/tasks/estimate-missing":
+                queued = [
+                    task["id"]
+                    for task in list_tasks(self.db_path)
+                    if priority.needs_estimate(task) and priority.queue_estimate(task["id"])
+                ]
+                self._send_json({"queued": queued}, 202)
+            elif re.fullmatch(r"/api/tasks/\d+/estimate", path):
+                task_id = int(path.split("/")[3])
+                if get_task(task_id, self.db_path) is None:
+                    self._send_json({"error": "Task not found."}, 404)
+                elif not priority.queue_estimate(task_id, overwrite=True):
+                    self._send_json({"error": "This task is already being estimated."}, 409)
+                else:
+                    self._send_json({"task": priority.with_priority(get_task(task_id, self.db_path))}, 202)
             elif path == "/api/notifications/test":
                 self._send_json(notifications.send_test())
             elif path == "/api/events":
@@ -226,7 +260,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
         try:
             data = self._read_json()
             editable = ("completed", "estimated_minutes", "title", "due_at", "planned_at")
-            if not any(key in data for key in editable):
+            details = ("description", "importance", "priority")
+            if not any(key in data for key in editable + details):
                 raise ValueError("Nothing to change.")
             task = get_task(task_id, self.db_path)
             if task is not None and any(key in data for key in editable[1:]):
@@ -242,6 +277,15 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     clear_plan="planned_at" in data and not planned_at,
                     db_path=self.db_path,
                 )
+            if task is not None and any(key in data for key in details):
+                task = set_task_details(
+                    task_id,
+                    description=data.get("description"),
+                    # "" clears importance / priority back to automatic.
+                    importance=(data["importance"] or "") if "importance" in data else None,
+                    priority_override=(data.get("priority") or "") if "priority" in data else None,
+                    db_path=self.db_path,
+                )
             if task is not None and "completed" in data:
                 completed = data.get("completed")
                 if not isinstance(completed, bool):
@@ -250,7 +294,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
             if task is None:
                 self._send_json({"error": "Task not found."}, 404)
             else:
-                self._send_json({"task": task})
+                self._send_json({"task": priority.with_priority(task)})
         except ValueError as error:
             self._send_json({"error": str(error)}, 400)
 
@@ -314,6 +358,7 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", 8000), PlannerHandler)
     reminders = notifications.ReminderThread(PlannerHandler.db_path)
     reminders.start()  # deadline reminders: checks every minute in the background
+    priority.start_worker(PlannerHandler.db_path)  # AI effort estimates, one at a time
     print(f"Daily Planner is running at http://127.0.0.1:8000 (Ollama model: {MODEL})")
     print("Press Ctrl+C to stop.")
     try:

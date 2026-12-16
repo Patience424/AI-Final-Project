@@ -21,7 +21,7 @@ from planner import (
     list_tasks,
     save_calendar_events,
     set_task_completed,
-    update_task,
+    set_task_fields,
 )
 
 
@@ -31,26 +31,26 @@ def _at(days, hour, minute=0):
     return datetime.combine(day, time(hour, minute))
 
 
-# (title, deadline or None, completed, estimated minutes)
+# (title, deadline or None, completed, estimated minutes, importance 1-5)
 SAMPLE_TASKS = [
-    ("Submit data science assignment 3", lambda: _at(-1, 23, 59), False, 180),
-    ("Pay phone bill", lambda: _at(-2, 12), False, 15),
-    ("Email teacher about project feedback", lambda: _at(0, 17), False, 20),
-    ("Buy groceries for the week", lambda: _at(0, 20), False, 45),
-    ("Prepare the group meeting agenda", lambda: _at(1, 9, 30), False, 30),
-    ("Fix the login bug in the team project", lambda: _at(1, 23, 59), False, 240),
-    ("Do the laundry", lambda: _at(1, 22), False, 60),
-    ("Finish AI final project report (10 pages)", lambda: _at(2, 23, 59), False, 480),
-    ("Read chapter 5 of the networking textbook", lambda: _at(3, 18), False, 120),
-    ("Prepare slides for the AI project demo", lambda: _at(4, 10), False, 180),
-    ("Write a cover letter for the internship", lambda: _at(5, 17), False, 120),
-    ("Study for the statistics exam", lambda: _at(6, 9), False, 600),
-    ("Renew student bus pass", lambda: _at(9, 17), False, 30),
-    ("Book a dentist appointment", None, False, 15),
-    ("Review lecture notes from week 12", None, False, 60),
-    ("Practice coding interview questions", None, False, 90),
-    ("Register for the January exam session", lambda: _at(-3, 12), True, 15),
-    ("Clean up the project's GitHub repository", None, True, 60),
+    ("Submit data science assignment 3", lambda: _at(-1, 23, 59), False, 180, 5),
+    ("Pay phone bill", lambda: _at(-2, 12), False, 15, 4),
+    ("Email teacher about project feedback", lambda: _at(0, 17), False, 20, 3),
+    ("Buy groceries for the week", lambda: _at(0, 20), False, 45, 2),
+    ("Prepare the group meeting agenda", lambda: _at(1, 9, 30), False, 30, 3),
+    ("Fix the login bug in the team project", lambda: _at(1, 23, 59), False, 240, 4),
+    ("Do the laundry", lambda: _at(1, 22), False, 60, 2),
+    ("Finish AI final project report (10 pages)", lambda: _at(2, 23, 59), False, 480, 5),
+    ("Read chapter 5 of the networking textbook", lambda: _at(3, 18), False, 120, 3),
+    ("Prepare slides for the AI project demo", lambda: _at(4, 10), False, 180, 4),
+    ("Write a cover letter for the internship", lambda: _at(5, 17), False, 120, 4),
+    ("Study for the statistics exam", lambda: _at(6, 9), False, 600, 5),
+    ("Renew student bus pass", lambda: _at(9, 17), False, 30, 3),
+    ("Book a dentist appointment", None, False, 15, 3),
+    ("Review lecture notes from week 12", None, False, 60, 2),
+    ("Practice coding interview questions", None, False, 90, 2),
+    ("Register for the January exam session", lambda: _at(-3, 12), True, 15, 5),
+    ("Clean up the project's GitHub repository", None, True, 60, 1),
 ]
 
 # (title, day offset, start hour, duration in hours, location)
@@ -92,13 +92,21 @@ def seed(db_path=DEFAULT_DB_PATH):
     initialize_database(db_path)
     existing = {task["title"]: task for task in list_tasks(db_path)}
     added = 0
-    for title, deadline, completed, minutes in SAMPLE_TASKS:
+    for title, deadline, completed, minutes, importance in SAMPLE_TASKS:
         if title in existing:
-            if existing[title]["estimated_minutes"] is None:
-                update_task(existing[title]["id"], estimated_minutes=minutes, db_path=db_path)
+            task = existing[title]
+            fields = {}
+            if task["estimated_minutes"] is None:
+                fields.update(estimated_minutes=minutes, estimate_source="sample")
+            if task["importance"] is None:
+                fields.update(importance=importance, importance_source="sample")
+            set_task_fields(task["id"], fields, db_path)
             continue
         due_at = deadline().isoformat(timespec="minutes") if deadline else None
-        task = create_task(title, due_at, db_path, estimated_minutes=minutes)
+        task = create_task(title, due_at, db_path, estimated_minutes=minutes, estimate_source="sample")
+        set_task_fields(
+            task["id"], {"importance": importance, "importance_source": "sample"}, db_path
+        )
         if completed:
             set_task_completed(task["id"], True, db_path)
         added += 1

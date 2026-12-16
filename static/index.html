@@ -90,6 +90,32 @@
     }
     .delete:hover { background: #f7e9e5; color: #a4442b; }
     .task-actions { display: flex; align-items: center; gap: 9px; }
+    .task-main { display: grid; gap: 4px; min-width: 0; }
+    .task-open { border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+    .task-open:hover .task-title { text-decoration: underline; text-decoration-color: #c9c8bf; }
+    .task-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11px; color: var(--muted); }
+    .prio { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; font-weight: 650; border: 1px solid transparent; cursor: help; }
+    .prio::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .prio.high { color: #a4442b; background: #f8e6e0; border-color: #f0cfc4; }
+    .prio.medium { color: #8a6412; background: #f8efd9; border-color: #eedfb8; }
+    .prio.low { color: #4f6b58; background: var(--green-soft); border-color: #dce8dc; }
+    .prio .prio-score { font-weight: 500; opacity: .75; }
+    .start-here { color: var(--green); font-weight: 700; }
+    .estimating { font-style: italic; }
+    .estimating::before { content: "✳ "; display: inline-block; animation: spin 1.6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .task.recommended { background: linear-gradient(90deg, var(--green-soft), transparent 70%); border-radius: 10px; }
+    .ai-button { border: 1px solid var(--line); border-radius: 999px; background: var(--paper); color: var(--green);
+      font-size: 11px; font-weight: 650; padding: 4px 10px; cursor: pointer; }
+    .ai-button:hover { background: var(--green-soft); }
+    .ai-button:disabled { opacity: .6; cursor: wait; }
+    .priority-box { display: grid; gap: 6px; padding: 12px; border-radius: 12px; background: #f7f6f1; font-size: 12px; }
+    .priority-box-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .priority-box ul { margin: 0; padding-left: 18px; color: #4b4f46; }
+    .priority-box .ai-reason { margin: 0; color: var(--muted); }
+    .field textarea { width: 100%; min-height: 56px; resize: vertical; font: inherit; font-size: 13px; font-weight: 400;
+      padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; }
     .empty { padding: 34px 12px 25px; text-align: center; color: var(--muted); }
     .empty-icon { font-size: 26px; margin-bottom: 5px; }
     .empty p { margin: 4px; }
@@ -182,6 +208,7 @@
     .block.block-task { background: #fbe9dd; border-color: var(--orange); color: #6a3416; }
     .block.block-task.overdue { background: #f8dfd8; border-color: #b4452b; color: #6e2414; }
     .block.block-task.no-estimate { border-style: dashed; }
+    .block.block-task.prio-high { border-left-width: 4px; }
     .now-line { position: absolute; left: -1px; right: 0; height: 2px; background: #c84b31; z-index: 2; }
     .now-line::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: #c84b31; }
     .week-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0 0; color: var(--muted); font-size: 11px; }
@@ -299,6 +326,7 @@
       <section class="card tasks-card" aria-labelledby="tasks-heading">
         <div class="section-heading">
           <h2 id="tasks-heading">Your tasks</h2>
+          <button type="button" class="ai-button" id="estimate-missing" hidden title="Let the AI estimate time and importance for tasks that don't have them yet">✳ Estimate with AI</button>
           <span class="count" id="task-count"></span>
         </div>
         <form class="task-form" id="task-form">
@@ -394,6 +422,37 @@
         <label class="field" data-for="task">When you'll do it <span class="field-hint">— leave empty to let Daybook plan it</span>
           <input id="item-planned" type="datetime-local">
         </label>
+        <label class="field" data-for="task">Details (optional) <span class="field-hint">— helps the AI estimate</span>
+          <textarea id="item-description" maxlength="2000" placeholder="e.g. 10 pages, needs the lab results first"></textarea>
+        </label>
+        <div class="field-row" data-for="task">
+          <label class="field">How important is it?
+            <select id="item-importance">
+              <option value="">Not set</option>
+              <option value="1">1 · Optional</option>
+              <option value="2">2 · Minor</option>
+              <option value="3">3 · Normal</option>
+              <option value="4">4 · Important</option>
+              <option value="5">5 · Critical</option>
+            </select>
+          </label>
+          <label class="field">Priority
+            <select id="item-priority">
+              <option value="" id="item-priority-auto">Automatic</option>
+              <option value="high">High (set by you)</option>
+              <option value="medium">Medium (set by you)</option>
+              <option value="low">Low (set by you)</option>
+            </select>
+          </label>
+        </div>
+        <div class="priority-box" id="item-priority-box" data-for="task">
+          <div class="priority-box-head">
+            <span id="item-priority-summary"></span>
+            <button type="button" class="ai-button" id="item-estimate-ai">✳ Estimate with AI</button>
+          </div>
+          <ul id="item-priority-reasons"></ul>
+          <p class="ai-reason" id="item-ai-reason"></p>
+        </div>
         <div class="field-row" data-for="event">
           <label class="field">Start
             <input id="item-start" type="datetime-local">
@@ -502,9 +561,44 @@
       return { text: formatted, overdue };
     }
 
-    function renderTasks(tasks) {
+    const LEVEL_RANK = { high: 0, medium: 1, low: 2 };
+    const LEVEL_NAME = { high: "High", medium: "Medium", low: "Low" };
+    const SOURCE_NAME = { user: "set by you", ai: "AI estimate", guess: "rough guess", sample: "sample data" };
+    let tasksById = {};
+    let recommendedId = null;
+    let estimatePoll = null;
+
+    function byPriority(a, b) {
+      if (a.completed !== b.completed) return a.completed ? 1 : -1;
+      const pa = a.priority, pb = b.priority;
+      return (LEVEL_RANK[pa.level] - LEVEL_RANK[pb.level]) || (pb.score - pa.score)
+        || (a.due_at || "9999").localeCompare(b.due_at || "9999") || a.id - b.id;
+    }
+
+    function needsEstimate(task) {
+      return !task.completed && (!["user", "ai"].includes(task.estimate_source) || !["user", "ai"].includes(task.importance_source));
+    }
+
+    function priorityChip(task) {
+      const info = task.priority;
+      const chip = document.createElement("span");
+      chip.className = `prio ${info.level}`;
+      chip.textContent = LEVEL_NAME[info.level];
+      const score = document.createElement("span");
+      score.className = "prio-score";
+      score.textContent = info.overridden ? "· yours" : `· ${info.score}`;
+      chip.append(score);
+      chip.title = `Priority ${LEVEL_NAME[info.level].toLowerCase()} (score ${info.score}/100)\n• ` + info.reasons.join("\n• ");
+      return chip;
+    }
+
+    function renderTasks(tasks, recommended) {
+      tasks = [...tasks].sort(byPriority);
+      tasksById = Object.fromEntries(tasks.map(task => [task.id, task]));
+      recommendedId = recommended ?? null;
       const openCount = tasks.filter(task => !task.completed).length;
       taskCount.textContent = `${openCount} open`;
+      document.getElementById("estimate-missing").hidden = !tasks.some(needsEstimate);
       taskList.replaceChildren();
       if (!tasks.length) {
         const empty = document.createElement("div");
@@ -538,9 +632,38 @@
             checkbox.checked = !checkbox.checked;
           }
         });
+        const main = document.createElement("div");
+        main.className = "task-main";
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "task-open";
+        open.title = "Edit, estimate or set priority";
         const title = document.createElement("span");
         title.className = "task-title";
         title.textContent = task.title;
+        open.append(title);
+        open.addEventListener("click", () => openTaskEditor(task.id));
+        main.append(open);
+        if (!task.completed) {
+          const meta = document.createElement("div");
+          meta.className = "task-meta";
+          meta.append(priorityChip(task));
+          if (task.id === recommendedId) {
+            row.classList.add("recommended");
+            const start = document.createElement("span");
+            start.className = "start-here";
+            start.textContent = "★ Start here";
+            start.title = "Highest priority right now: " + task.priority.reasons.join(", ");
+            meta.append(start);
+          }
+          if (task.estimate_status === "pending") {
+            const busy = document.createElement("span");
+            busy.className = "estimating";
+            busy.textContent = "AI is estimating…";
+            meta.append(busy);
+          }
+          main.append(meta);
+        }
         const actions = document.createElement("div");
         actions.className = "task-actions";
         const due = document.createElement("span");
@@ -570,7 +693,9 @@
           const estimate = document.createElement("select");
           estimate.className = "estimate-select";
           estimate.setAttribute("aria-label", `How long ${task.title} will take`);
-          estimate.title = "How long will it take?";
+          estimate.title = task.estimate_source
+            ? `How long will it take? (${SOURCE_NAME[task.estimate_source] || task.estimate_source})`
+            : "How long will it take?";
           fillEstimateSelect(estimate, task.estimated_minutes);
           estimate.addEventListener("change", async () => {
             try {
@@ -583,16 +708,42 @@
           actions.append(estimate);
         }
         actions.append(due, remove);
-        row.append(checkbox, title, actions);
+        row.append(checkbox, main, actions);
         taskList.append(row);
       }
     }
 
     async function refreshTasks() {
       const data = await api("/api/tasks");
-      renderTasks(data.tasks);
+      renderTasks(data.tasks, data.recommended_id);
       refreshPlan().catch(error => showToast(error.message));
+      // While the AI estimates in the background, check back every few seconds.
+      clearTimeout(estimatePoll);
+      if (data.tasks.some(task => task.estimate_status === "pending")) {
+        estimatePoll = setTimeout(() => refreshTasks().catch(() => {}), 4000);
+      }
+      if (editing && editing.kind === "task" && editing.id && itemDialog.open && tasksById[editing.id]) {
+        const fresh = tasksById[editing.id];
+        if (editing.waiting && fresh.estimate_status !== "pending") {
+          // The estimate the user asked for is in: show the new values.
+          editing.waiting = false;
+          editing.original = fresh;
+          fillEstimateSelect(document.getElementById("item-estimate"), fresh.estimated_minutes || null);
+          document.getElementById("item-importance").value = fresh.importance ? String(fresh.importance) : "";
+        }
+        showPriorityBox(fresh);
+      }
     }
+
+    document.getElementById("estimate-missing").addEventListener("click", async () => {
+      try {
+        const result = await api("/api/tasks/estimate-missing", { method: "POST", body: "{}" });
+        showToast(result.queued.length
+          ? `The AI is estimating ${result.queued.length} task${result.queued.length === 1 ? "" : "s"} in the background.`
+          : "Every task already has an estimate.");
+        await refreshTasks();
+      } catch (error) { showToast(error.message); }
+    });
 
     // ---- Estimated time -------------------------------------------------
     const ESTIMATES = [15, 30, 45, 60, 90, 120, 180, 240, 360, 480, 600];
@@ -768,6 +919,7 @@
           if (item.kind === "task") {
             if (d.overdue) el.classList.add("overdue");
             if (!d.estimated) el.classList.add("no-estimate");
+            if (d.priority === "high") el.classList.add("prio-high");
           }
           const blockHeight = (item.end - item.start) / 60 * HOUR_PX;
           el.style.top = `${top(Math.max(item.start, first * 60)) + 1}px`;
@@ -790,6 +942,7 @@
             if (d.parts > 1) tip += `\nPart ${d.part} of ${d.parts}`;
             tip += d.overdue ? "\nOverdue" : (d.due_at ? `\nDeadline: ${new Date(d.due_at).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : "\nNo deadline");
             if (!d.estimated) tip += "\nNo time estimate yet: planned as 1 h";
+            if (d.priority) tip += `\nPriority: ${d.priority}`;
           } else {
             tip += `\n${providerNames[d.provider] || (d.provider === "demo" ? "Sample data" : "Calendar")}`;
             if (d.location) tip += ` · ${d.location}`;
@@ -1010,21 +1163,67 @@
       document.getElementById("item-planned").value = toLocalInput(values.planned_at);
       document.getElementById("item-start").value = toLocalInput(values.start_at);
       document.getElementById("item-end").value = toLocalInput(values.end_at);
+      document.getElementById("item-description").value = values.description || "";
+      document.getElementById("item-importance").value = values.importance ? String(values.importance) : "";
+      document.getElementById("item-priority").value = values.priority_override || "";
       setItemKind(kind);
+      // Priority details only make sense for a task that exists.
+      const box = document.getElementById("item-priority-box");
+      if (isNew || kind !== "task" || !values.priority) box.hidden = true;
+      else showPriorityBox(values);
       itemDialog.showModal();
       if (!readOnly) document.getElementById("item-title").focus();
+    }
+
+    function showPriorityBox(task) {
+      const box = document.getElementById("item-priority-box");
+      box.hidden = false;
+      const info = task.priority;
+      document.getElementById("item-priority-summary").innerHTML = "";
+      const summary = document.getElementById("item-priority-summary");
+      summary.append(priorityChip(task));
+      summary.append(` score ${info.score}/100`);
+      document.getElementById("item-priority-auto").textContent =
+        info.overridden ? "Automatic" : `Automatic (now ${LEVEL_NAME[info.level].toLowerCase()})`;
+      const list = document.getElementById("item-priority-reasons");
+      list.replaceChildren(...info.reasons.map(reason => {
+        const li = document.createElement("li");
+        li.textContent = reason;
+        return li;
+      }));
+      const reason = document.getElementById("item-ai-reason");
+      const button = document.getElementById("item-estimate-ai");
+      if (task.estimate_status === "pending") {
+        reason.textContent = "The AI is estimating this task… (this can take a minute on a laptop)";
+        reason.className = "ai-reason estimating";
+        button.disabled = true;
+      } else {
+        const sources = [];
+        if (task.estimate_source) sources.push(`time: ${SOURCE_NAME[task.estimate_source] || task.estimate_source}`);
+        if (task.importance_source) sources.push(`importance: ${SOURCE_NAME[task.importance_source] || task.importance_source}`);
+        reason.textContent = (task.ai_reason ? `AI: “${task.ai_reason}” ` : "") + (sources.length ? `(${sources.join(", ")})` : "No estimate yet.");
+        reason.className = "ai-reason";
+        button.disabled = false;
+      }
+    }
+
+    function openTaskEditor(taskId, block) {
+      const task = tasksById[taskId];
+      if (!task) return;
+      editing = { kind: "task", id: task.id, title: task.title, original: task };
+      const pinned = block ? block.pinned : Boolean(task.planned_at);
+      openDialog({
+        heading: "Edit task",
+        sub: pinned ? "Pinned by you. Drag it in the week to move it." : "Planned by Daybook. Set “When” to pin it to a time.",
+        kind: "task",
+        values: task,
+      });
     }
 
     function openItemEditor(item) {
       const d = item.data;
       if (item.kind === "task") {
-        editing = { kind: "task", id: d.task_id, title: d.title };
-        openDialog({
-          heading: "Edit task",
-          sub: d.pinned ? "Pinned by you. Drag it in the week to move it." : "Planned by Daybook. Set “When” to pin it to a time.",
-          kind: "task",
-          values: { ...d, planned_at: d.planned_at },
-        });
+        openTaskEditor(d.task_id, d);
       } else if (d.editable) {
         editing = { kind: "event", id: d.id, title: d.title };
         openDialog({
@@ -1063,12 +1262,21 @@
       try {
         if (editing.kind === "task") {
           const estimate = document.getElementById("item-estimate").value;
+          const description = document.getElementById("item-description").value.trim();
+          const importance = document.getElementById("item-importance").value;
+          const level = document.getElementById("item-priority").value;
+          const original = editing.original || {};
           const body = {
             title,
             due_at: document.getElementById("item-due").value || null,
             planned_at: document.getElementById("item-planned").value || null,
-            ...(estimate ? { estimated_minutes: Number(estimate) } : {}),
           };
+          // Only send what changed: a changed estimate or importance counts as
+          // "set by you" and the AI won't overwrite it later.
+          if (estimate && Number(estimate) !== original.estimated_minutes) body.estimated_minutes = Number(estimate);
+          if (description !== (original.description || "")) body.description = description;
+          if (importance !== (original.importance ? String(original.importance) : "")) body.importance = importance ? Number(importance) : null;
+          if (level !== (original.priority_override || "")) body.priority = level || null;
           if (editing.isNew) {
             await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
             showToast("Task added.");
@@ -1098,6 +1306,19 @@
     }
 
     document.getElementById("item-form").addEventListener("submit", saveItem);
+    document.getElementById("item-estimate-ai").addEventListener("click", async () => {
+      const button = document.getElementById("item-estimate-ai");
+      button.disabled = true;
+      try {
+        await api(`/api/tasks/${editing.id}/estimate`, { method: "POST", body: "{}" });
+        editing.waiting = true;
+        showToast("The AI is estimating this task. The dialog updates when it's done.");
+        await refreshTasks();
+      } catch (error) {
+        document.getElementById("item-error").textContent = error.message;
+        button.disabled = false;
+      }
+    });
     document.getElementById("item-close").addEventListener("click", () => itemDialog.close());
     document.getElementById("kind-task").addEventListener("click", () => setItemKind("task"));
     document.getElementById("kind-event").addEventListener("click", () => setItemKind("event"));
