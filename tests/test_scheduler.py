@@ -94,6 +94,51 @@ class SchedulerTests(unittest.TestCase):
         planner.set_task_completed(task["id"], True, self.db)
         self.assertEqual(self.blocks(self.plan(), "Done already"), [])
 
+    def test_pinned_task_stays_put_and_others_plan_around_it(self):
+        pinned = planner.create_task("Pinned", None, self.db, estimated_minutes=60)
+        planner.update_task(pinned["id"], planned_at="2026-12-16T09:00", db_path=self.db)
+        planner.create_task("Auto", None, self.db, estimated_minutes=30)
+        plan = self.plan()
+        self.assertEqual(self.blocks(plan, "Pinned"), [("2026-12-16T09:00", "2026-12-16T10:00")])
+        self.assertEqual(self.blocks(plan, "Auto"), [("2026-12-16T10:00", "2026-12-16T10:30")])
+        self.assertTrue(plan["days"][0]["blocks"][0]["pinned"])
+
+    def test_pinned_after_deadline_warns_and_unpin_replans(self):
+        task = planner.create_task("Essay", "2026-12-16T12:00", self.db, estimated_minutes=60)
+        planner.update_task(task["id"], planned_at="2026-12-16T15:00", db_path=self.db)
+        plan = self.plan()
+        self.assertIn("after its deadline", plan["warnings"][0]["message"])
+        planner.update_task(task["id"], clear_plan=True, db_path=self.db)
+        self.assertEqual(self.blocks(self.plan(), "Essay"), [("2026-12-16T09:00", "2026-12-16T10:00")])
+
+    def test_pin_in_the_past_is_planned_again(self):
+        task = planner.create_task("Missed", None, self.db, estimated_minutes=30)
+        planner.update_task(task["id"], planned_at="2026-12-15T09:00", db_path=self.db)
+        self.assertEqual(self.blocks(self.plan(), "Missed"), [("2026-12-16T09:00", "2026-12-16T09:30")])
+
+    def test_own_events_can_be_added_edited_and_deleted_but_synced_ones_cannot(self):
+        event_id = planner.add_local_event("Dentist", "2026-12-16T10:00", "2026-12-16T11:00", self.db)
+        day = self.plan()["days"][0]
+        event = next(e for e in day["events"] if e["title"] == "Dentist")
+        self.assertTrue(event["editable"])
+        self.assertEqual((event["start_at"], event["end_at"]), ("2026-12-16T10:00", "2026-12-16T11:00"))
+
+        self.assertTrue(planner.update_local_event(event_id, "Dentist (moved)", "2026-12-16T14:00",
+                                                   "2026-12-16T15:30", self.db))
+        event = next(e for e in self.plan()["days"][0]["events"] if e["id"] == event_id)
+        self.assertEqual((event["title"], event["start_at"], event["end_at"]),
+                         ("Dentist (moved)", "2026-12-16T14:00", "2026-12-16T15:30"))
+        with self.assertRaises(ValueError):
+            planner.update_local_event(event_id, "x", "2026-12-16T15:00", "2026-12-16T14:00", self.db)
+
+        planner.save_calendar_events("ics", [{"id": "g1", "title": "Synced", "start_at": _utc("2026-12-16T12:00"),
+                                              "end_at": _utc("2026-12-16T13:00"), "location": "", "web_url": ""}], self.db)
+        self.assertFalse(planner.update_local_event("g1", "Hacked", "2026-12-16T12:00", "2026-12-16T13:00", self.db))
+        self.assertFalse(planner.delete_local_event("g1", self.db))
+        self.assertTrue(planner.delete_local_event(event_id, self.db))
+        titles = [e["title"] for e in self.plan()["days"][0]["events"]]
+        self.assertEqual(titles, ["Synced"])
+
     def test_estimate_validation(self):
         for bad in (0, 4, 2000, "abc", True):
             with self.subTest(bad=bad):

@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,9 +13,12 @@ from planner import (
     MODEL,
     OllamaError,
     check_ollama,
+    add_local_event,
     create_task,
+    delete_local_event,
     delete_task,
     get_task,
+    update_local_event,
     update_task,
     list_tasks,
     set_task_completed,
@@ -149,7 +153,14 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     self.db_path,
                     estimated_minutes=data.get("estimated_minutes"),
                 )
+                if task and data.get("planned_at"):
+                    task = update_task(task["id"], planned_at=data["planned_at"], db_path=self.db_path)
                 self._send_json({"task": task}, 201)
+            elif path == "/api/events":
+                event_id = add_local_event(
+                    data.get("title"), data.get("start_at"), data.get("end_at"), self.db_path
+                )
+                self._send_json({"id": event_id}, 201)
             elif path == "/api/chat":
                 question = data.get("question", "")
                 if not isinstance(question, str) or not question.strip():
@@ -184,18 +195,41 @@ class PlannerHandler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         if not self._local_origin():
             return
+        event_id = self._event_id_from_path()
+        if event_id is not None:
+            try:
+                data = self._read_json()
+                if update_local_event(
+                    event_id, data.get("title"), data.get("start_at"), data.get("end_at"), self.db_path
+                ):
+                    self._send_json({"updated": True})
+                else:
+                    self._send_json(
+                        {"error": "This event comes from a synced calendar and can't be edited here."}, 404
+                    )
+            except ValueError as error:
+                self._send_json({"error": str(error)}, 400)
+            return
         task_id = self._task_id_from_path()
         if task_id is None:
             return
         try:
             data = self._read_json()
-            if "completed" not in data and "estimated_minutes" not in data:
+            editable = ("completed", "estimated_minutes", "title", "due_at", "planned_at")
+            if not any(key in data for key in editable):
                 raise ValueError("Nothing to change.")
             task = get_task(task_id, self.db_path)
-            if task is not None and "estimated_minutes" in data:
+            if task is not None and any(key in data for key in editable[1:]):
+                due_at = data.get("due_at")
+                planned_at = data.get("planned_at")
                 task = update_task(
                     task_id,
-                    estimated_minutes=data["estimated_minutes"],
+                    title=data.get("title"),
+                    due_at=due_at or None,
+                    clear_deadline="due_at" in data and not due_at,
+                    estimated_minutes=data.get("estimated_minutes"),
+                    planned_at=planned_at or None,
+                    clear_plan="planned_at" in data and not planned_at,
                     db_path=self.db_path,
                 )
             if task is not None and "completed" in data:
@@ -214,6 +248,15 @@ class PlannerHandler(BaseHTTPRequestHandler):
         if not self._local_origin():
             return
         path = urlparse(self.path).path
+        event_id = self._event_id_from_path()
+        if event_id is not None:
+            if delete_local_event(event_id, self.db_path):
+                self._send_json({"deleted": True})
+            else:
+                self._send_json(
+                    {"error": "This event comes from a synced calendar and can't be deleted here."}, 404
+                )
+            return
         if path in ("/api/calendars/canvas", "/api/calendars/outlook", "/api/calendars/ics"):
             provider = path.rsplit("/", 1)[-1]
             try:
@@ -230,6 +273,13 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self._send_json({"deleted": True})
         else:
             self._send_json({"error": "Task not found."}, 404)
+
+    def _event_id_from_path(self):
+        """The event ID from /api/events/<id>, or None for other paths."""
+        parts = urlparse(self.path).path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["api", "events"] and re.fullmatch(r"[\w-]{1,80}", parts[2]):
+            return parts[2]
+        return None
 
     def _task_id_from_path(self):
         parts = urlparse(self.path).path.strip("/").split("/")

@@ -13,6 +13,9 @@ The logic is plain Python, so every placement can be explained:
    days if needed.
 4. If a task doesn't fit before its deadline, it gets a warning saying how
    much time is missing.
+
+Tasks the user pinned to a time (by dragging them in the week view) are
+placed first, exactly where they were put; the rest is planned around them.
 """
 
 from datetime import datetime, time, timedelta
@@ -119,7 +122,36 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
         key=lambda t: _priority_key(t, now),
     )
     warnings = []
+    by_date = {day["date"]: day for day in day_list}
+
+    # 1) Tasks the user pinned to a time (by dragging them) go exactly there.
+    auto_tasks = []
     for task in tasks:
+        pin = planner._local_naive(task["planned_at"]) if task.get("planned_at") else None
+        if pin is None:
+            auto_tasks.append(task)
+            continue
+        needed = task["estimated_minutes"] or DEFAULT_ESTIMATE
+        end = min(pin + timedelta(minutes=needed),
+                  datetime.combine(pin.date() + timedelta(days=1), time.min))
+        if end <= now:
+            auto_tasks.append(task)  # pinned time has passed and it isn't done: plan it again
+            continue
+        day = by_date.get(pin.date())
+        if day is None:
+            continue  # pinned to a day after this week: it's planned, just not shown
+        due = planner._local_naive(task["due_at"]) if task["due_at"] else None
+        overdue = bool(due and due < now)
+        day["free"] = _subtract(day["free"], pin, end)
+        day["blocks"].append(_block(task, pin, end, 1, 1, overdue, pinned=True))
+        if due and not overdue and end > due:
+            warnings.append({
+                "task_id": task["id"], "title": task["title"],
+                "message": f"is planned to finish after its deadline ({planner.describe_deadline(task['due_at'], now)})",
+            })
+
+    # 2) Everything else goes into the earliest free time, in priority order.
+    for task in auto_tasks:
         needed = task["estimated_minutes"] or DEFAULT_ESTIMATE
         due = planner._local_naive(task["due_at"]) if task["due_at"] else None
         overdue = bool(due and due < now)
@@ -147,17 +179,7 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
                     new_free.append((start, end))
             day["free"] = new_free
         for number, (day, start, end) in enumerate(parts, 1):
-            day["blocks"].append({
-                "task_id": task["id"],
-                "title": task["title"],
-                "start_at": start.isoformat(timespec="minutes"),
-                "end_at": end.isoformat(timespec="minutes"),
-                "part": number,
-                "parts": len(parts),
-                "overdue": overdue,
-                "estimated": task["estimated_minutes"] is not None,
-                "due_at": task["due_at"],
-            })
+            day["blocks"].append(_block(task, start, end, number, len(parts), overdue))
         if remaining > 0:
             short = remaining
             if due and not overdue:
@@ -182,6 +204,8 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
             "date": day["date"].isoformat(),
             "events": [
                 {
+                    "id": e["id"],
+                    "editable": e["provider"] in planner.EDITABLE_EVENT_PROVIDERS,
                     "title": e["title"],
                     "start_at": e["start"].isoformat(timespec="minutes"),
                     "end_at": e["end"].isoformat(timespec="minutes"),
@@ -202,6 +226,23 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS,
         "day_start": day_start.strftime("%H:%M"),
         "day_end": day_end.strftime("%H:%M"),
         "default_estimate": DEFAULT_ESTIMATE,
+    }
+
+
+def _block(task, start, end, part, parts, overdue, pinned=False):
+    return {
+        "task_id": task["id"],
+        "title": task["title"],
+        "start_at": start.isoformat(timespec="minutes"),
+        "end_at": end.isoformat(timespec="minutes"),
+        "part": part,
+        "parts": parts,
+        "overdue": overdue,
+        "pinned": pinned,
+        "estimated": task["estimated_minutes"] is not None,
+        "estimated_minutes": task["estimated_minutes"],
+        "due_at": task["due_at"],
+        "planned_at": task.get("planned_at"),
     }
 
 

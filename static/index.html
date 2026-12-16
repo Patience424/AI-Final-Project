@@ -174,6 +174,27 @@
     .legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
     .plan-warnings { margin-top: 12px; display: grid; gap: 6px; }
     .plan-warning { padding: 8px 11px; border-radius: 9px; background: #fbefeb; color: #8a3a27; font-size: 12px; }
+    .day-col { cursor: cell; }
+    .block { user-select: none; touch-action: none; }
+    .block.editable { cursor: grab; }
+    .block.block-event:not(.editable) { cursor: pointer; background: #edf2ee; border-style: dotted; }
+    .block:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+    .block.dragging { cursor: grabbing; z-index: 5; opacity: .92; box-shadow: 0 8px 22px rgba(0,0,0,.18); }
+    .resize-handle { position: absolute; left: 0; right: 0; bottom: 0; height: 7px; cursor: ns-resize; }
+    .resize-handle::after { content: ""; position: absolute; left: 50%; bottom: 2px; width: 18px; height: 2px;
+      margin-left: -9px; border-radius: 2px; background: currentColor; opacity: 0; transition: opacity .15s; }
+    .block:hover .resize-handle::after { opacity: .35; }
+    .item-fields { display: grid; gap: 12px; margin: 14px 0 4px; }
+    .field { display: grid; gap: 5px; font-size: 12px; font-weight: 600; color: #4b4f46; }
+    .field input, .field select { width: 100%; font-weight: 400; }
+    .field select { padding: 10px 8px; border-radius: 10px; font-size: 13px; }
+    .field-hint { font-weight: 400; color: var(--muted); }
+    .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .item-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+    .item-actions .primary { min-height: 38px; padding: 0 20px; }
+    .item-actions .danger { margin-right: auto; color: #a4442b; }
+    .item-dialog { width: min(520px, calc(100vw - 28px)); }
+    @media (max-width: 600px) { .field-row { grid-template-columns: 1fr; } }
     .estimate-select { border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--muted);
       font-size: 11px; padding: 3px 4px; }
     #task-estimate { border-radius: 10px; padding: 0 8px; font-size: 13px; color: var(--muted); }
@@ -306,6 +327,8 @@
           <span><span class="legend-swatch" style="background:var(--orange)"></span>Planned task time</span>
           <span><span class="legend-swatch" style="background:#b4452b"></span>Overdue task</span>
           <span>Dashed edge = no time estimate yet (planned as 1 h)</span>
+          <span>📌 = pinned by you</span>
+          <span><strong>Click</strong> a block to edit · <strong>drag</strong> to move · drag its <strong>bottom edge</strong> to change the length · click an <strong>empty spot</strong> to add</span>
           <span id="working-hours"></span>
         </div>
         <div id="plan-warnings" class="plan-warnings" aria-live="polite"></div>
@@ -315,6 +338,53 @@
       </section>
     </div>
   </main>
+  <dialog class="dialog item-dialog" id="item-dialog" aria-labelledby="item-heading">
+    <form class="dialog-content" id="item-form" novalidate>
+      <div class="dialog-top">
+        <div>
+          <h2 id="item-heading">Edit</h2>
+          <p id="item-sub"></p>
+        </div>
+        <button type="button" class="dialog-close" id="item-close" aria-label="Close">×</button>
+      </div>
+      <div class="view-toggle" id="item-kind" role="group" aria-label="What to add">
+        <button type="button" id="kind-task" aria-pressed="true">Task</button>
+        <button type="button" id="kind-event" aria-pressed="false">Event</button>
+      </div>
+      <p class="dialog-copy" id="item-readonly" hidden></p>
+      <div id="item-fields" class="item-fields">
+        <label class="field">Title
+          <input id="item-title" type="text" maxlength="200" required>
+        </label>
+        <div class="field-row" data-for="task">
+          <label class="field">How long will it take?
+            <select id="item-estimate" class="estimate-select"></select>
+          </label>
+          <label class="field">Deadline (optional)
+            <input id="item-due" type="datetime-local">
+          </label>
+        </div>
+        <label class="field" data-for="task">When you'll do it <span class="field-hint">— leave empty to let Daybook plan it</span>
+          <input id="item-planned" type="datetime-local">
+        </label>
+        <div class="field-row" data-for="event">
+          <label class="field">Start
+            <input id="item-start" type="datetime-local">
+          </label>
+          <label class="field">End
+            <input id="item-end" type="datetime-local">
+          </label>
+        </div>
+      </div>
+      <div id="item-error" class="form-error" role="status"></div>
+      <div class="item-actions">
+        <button type="button" class="secondary danger" id="item-delete">Delete</button>
+        <button type="button" class="secondary" id="item-unpin">Let Daybook plan it</button>
+        <button type="button" class="secondary" id="item-done">Mark done</button>
+        <button type="submit" class="primary" id="item-save">Save</button>
+      </div>
+    </form>
+  </dialog>
   <dialog class="dialog" id="calendar-dialog" aria-labelledby="calendar-dialog-title">
     <div class="dialog-content">
       <div class="dialog-top">
@@ -572,6 +642,7 @@
       first = Math.max(0, first);
       last = Math.min(24, last);
       const top = minutes => (minutes - first * 60) / 60 * HOUR_PX;
+      planLayout = { first, last };
       const windowMinutes = (endH - startH) * 60;
       const todayIso = new Date().toLocaleDateString("en-CA");
 
@@ -637,6 +708,13 @@
         const col = document.createElement("div");
         col.className = "day-col" + (day.date === todayIso ? " today" : "");
         col.style.height = `${height}px`;
+        col.dataset.date = day.date;
+        col.addEventListener("click", event => {
+          if (event.target !== col && !event.target.classList.contains("off-hours")) return;
+          const rect = col.getBoundingClientRect();
+          const minute = snapMinutes(planLayout.first * 60 + (event.clientY - rect.top) / HOUR_PX * 60, "floor");
+          openNewItem(day.date, minute);
+        });
         for (const [from, to] of [[first * 60, startH * 60], [endH * 60, last * 60]]) {
           if (to <= from) continue;
           const shade = document.createElement("div");
@@ -689,7 +767,30 @@
             tip += `\n${providerNames[d.provider] || (d.provider === "demo" ? "Sample data" : "Calendar")}`;
             if (d.location) tip += ` · ${d.location}`;
           }
+          const editable = item.kind === "task" || d.editable;
+          if (item.kind === "task" && d.pinned) {
+            title.textContent = "📌 " + title.textContent;
+            tip += "\nPinned here by you";
+          }
+          tip += editable
+            ? "\n\nClick to edit · drag to move · drag the bottom edge to change the length"
+            : "\n\nFrom your synced calendar (read-only)";
           el.title = tip;
+          el.tabIndex = 0;
+          el.setAttribute("role", "button");
+          el.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openItemEditor(item); }
+          });
+          if (editable) {
+            el.classList.add("editable");
+            const handle = document.createElement("div");
+            handle.className = "resize-handle";
+            el.append(handle);
+            handle.addEventListener("pointerdown", event => startDrag(event, el, item, "resize"));
+            el.addEventListener("pointerdown", event => startDrag(event, el, item, "move"));
+          } else {
+            el.addEventListener("click", () => openItemEditor(item));
+          }
           col.append(el);
         }
 
@@ -720,8 +821,286 @@
     }
 
     async function refreshPlan() {
-      renderPlan(await api("/api/plan"));
+      const plan = await api("/api/plan");
+      if (drag) { pendingPlan = plan; return; }  // don't redraw under the user's mouse
+      renderPlan(plan);
     }
+
+    // ---- Editing the week: drag, resize, click ---------------------------
+    let planLayout = { first: 8, last: 22 };
+    let drag = null;
+    let pendingPlan = null;
+    const SNAP = 15;
+
+    function snapMinutes(minutes, mode = "round") {
+      const fn = mode === "floor" ? Math.floor : Math.round;
+      return Math.max(0, Math.min(24 * 60 - SNAP, fn(minutes / SNAP) * SNAP));
+    }
+
+    function clock(minutes) {
+      return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+    }
+
+    function localStamp(date, minutes) {
+      return `${date}T${clock(minutes)}`;
+    }
+
+    function startDrag(event, el, item, mode) {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      drag = {
+        el, item, mode, moved: false,
+        startX: event.clientX, startY: event.clientY,
+        top: parseFloat(el.style.top), height: parseFloat(el.style.height),
+      };
+      // Listen on the window: the block may move to another day column.
+      window.addEventListener("pointermove", onDragMove);
+      window.addEventListener("pointerup", onDragEnd);
+      window.addEventListener("pointercancel", onDragCancel);
+    }
+
+    function dragTimes() {
+      const startMin = snapMinutes(planLayout.first * 60 + (parseFloat(drag.el.style.top) - 1) / HOUR_PX * 60);
+      const length = Math.max(SNAP, snapMinutes((parseFloat(drag.el.style.height) + 2) / HOUR_PX * 60));
+      return { date: drag.el.parentElement.dataset.date, startMin, length };
+    }
+
+    function onDragMove(event) {
+      if (!drag) return;
+      const dx = event.clientX - drag.startX, dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      const { el } = drag;
+      el.classList.add("dragging");
+      const step = HOUR_PX * SNAP / 60;
+      const colHeight = el.parentElement.clientHeight;
+      if (drag.mode === "move") {
+        const target = document.elementsFromPoint(event.clientX, event.clientY)
+          .find(node => node.classList && node.classList.contains("day-col"));
+        if (target && target !== el.parentElement) target.append(el);
+        el.style.left = "2px";
+        el.style.width = "calc(100% - 4px)";
+        const newTop = Math.round((drag.top - 1 + dy) / step) * step + 1;
+        el.style.top = `${Math.max(1, Math.min(colHeight - parseFloat(el.style.height) - 1, newTop))}px`;
+      } else {
+        const newHeight = Math.round((drag.height + 2 + dy) / step) * step - 2;
+        el.style.height = `${Math.max(step - 2, Math.min(colHeight - parseFloat(el.style.top) - 1, newHeight))}px`;
+      }
+      const { startMin, length } = dragTimes();
+      let label = el.querySelector(".block-time");
+      if (!label) {
+        label = document.createElement("span");
+        label.className = "block-time";
+        el.insertBefore(label, el.querySelector(".resize-handle"));
+      }
+      label.textContent = `${clock(startMin)}–${clock(Math.min(startMin + length, 24 * 60))} · ${formatMinutes(length)}`;
+    }
+
+    function finishDrag() {
+      const { el } = drag;
+      window.removeEventListener("pointermove", onDragMove);
+      window.removeEventListener("pointerup", onDragEnd);
+      window.removeEventListener("pointercancel", onDragCancel);
+      el.classList.remove("dragging");
+      drag = null;
+    }
+
+    function onDragCancel() {
+      finishDrag();
+      refreshPlan().catch(() => {});
+    }
+
+    async function onDragEnd() {
+      if (!drag) return;
+      const { item, mode, moved } = drag;
+      if (!moved) {
+        finishDrag();
+        openItemEditor(item);
+        return;
+      }
+      const { date, startMin, length } = dragTimes();
+      finishDrag();
+      const d = item.data;
+      try {
+        if (item.kind === "task") {
+          const body = mode === "move"
+            ? { planned_at: localStamp(date, startMin) }
+            : {
+                estimated_minutes: Math.max(SNAP, (d.estimated_minutes || 60) + length - (item.end - item.start)),
+                ...(d.pinned ? {} : { planned_at: localStamp(date, startMin) }),
+              };
+          await api(`/api/tasks/${d.task_id}`, { method: "PATCH", body: JSON.stringify(body) });
+          showToast(mode === "move" ? `“${d.title}” pinned to ${clock(startMin)}.` : `“${d.title}” now takes ${formatMinutes(body.estimated_minutes)}.`);
+        } else {
+          const endDate = new Date(`${date}T00:00`);
+          endDate.setMinutes(startMin + length);
+          const end = `${endDate.toLocaleDateString("en-CA")}T${clock(endDate.getHours() * 60 + endDate.getMinutes())}`;
+          await api(`/api/events/${encodeURIComponent(d.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ title: d.title, start_at: localStamp(date, startMin), end_at: end }),
+          });
+          showToast(`“${d.title}” moved.`);
+        }
+      } catch (error) {
+        showToast(error.message);
+      }
+      pendingPlan = null;
+      await refreshTasks();
+    }
+
+    // ---- Edit dialog ----------------------------------------------------
+    const itemDialog = document.getElementById("item-dialog");
+    let editing = null;
+
+    function toLocalInput(value) {
+      return value ? value.slice(0, 16) : "";
+    }
+
+    function setItemKind(kind) {
+      editing.kind = kind;
+      for (const el of itemDialog.querySelectorAll("[data-for]")) {
+        el.hidden = el.dataset.for !== kind;
+      }
+      document.getElementById("kind-task").setAttribute("aria-pressed", String(kind === "task"));
+      document.getElementById("kind-event").setAttribute("aria-pressed", String(kind === "event"));
+    }
+
+    function openDialog({ heading, sub, kind, isNew, readOnly, values }) {
+      document.getElementById("item-heading").textContent = heading;
+      document.getElementById("item-sub").textContent = sub || "";
+      document.getElementById("item-error").textContent = "";
+      document.getElementById("item-kind").hidden = !isNew;
+      document.getElementById("item-readonly").hidden = !readOnly;
+      document.getElementById("item-fields").hidden = readOnly;
+      document.getElementById("item-save").hidden = readOnly;
+      document.getElementById("item-delete").hidden = isNew || readOnly;
+      document.getElementById("item-done").hidden = isNew || readOnly || kind !== "task";
+      document.getElementById("item-unpin").hidden = isNew || kind !== "task" || !values.planned_at;
+      document.getElementById("item-title").value = values.title || "";
+      document.getElementById("item-due").value = toLocalInput(values.due_at);
+      fillEstimateSelect(document.getElementById("item-estimate"), values.estimated_minutes || null);
+      document.getElementById("item-planned").value = toLocalInput(values.planned_at);
+      document.getElementById("item-start").value = toLocalInput(values.start_at);
+      document.getElementById("item-end").value = toLocalInput(values.end_at);
+      setItemKind(kind);
+      itemDialog.showModal();
+      if (!readOnly) document.getElementById("item-title").focus();
+    }
+
+    function openItemEditor(item) {
+      const d = item.data;
+      if (item.kind === "task") {
+        editing = { kind: "task", id: d.task_id, title: d.title };
+        openDialog({
+          heading: "Edit task",
+          sub: d.pinned ? "Pinned by you. Drag it in the week to move it." : "Planned by Daybook. Set “When” to pin it to a time.",
+          kind: "task",
+          values: { ...d, planned_at: d.planned_at },
+        });
+      } else if (d.editable) {
+        editing = { kind: "event", id: d.id, title: d.title };
+        openDialog({
+          heading: "Edit event",
+          sub: d.provider === "demo" ? "Sample event" : "Your own event in Daybook",
+          kind: "event",
+          values: d,
+        });
+      } else {
+        editing = { kind: "event", id: null, title: d.title };
+        const source = providerNames[d.provider] || "your calendar";
+        document.getElementById("item-readonly").textContent =
+          `“${d.title}” (${hhmm(d.start_at)}–${hhmm(d.end_at)}) comes from ${source}. Daybook only reads that calendar, so change or delete it in the calendar app itself. It will update here on the next sync.`;
+        openDialog({ heading: "Synced event", kind: "event", readOnly: true, values: d });
+      }
+    }
+
+    function openNewItem(date, minute) {
+      editing = { kind: "task", id: null, isNew: true };
+      const start = localStamp(date, minute);
+      const end = localStamp(date, Math.min(minute + 60, 24 * 60 - SNAP));
+      openDialog({
+        heading: "Add to your week",
+        sub: new Date(`${start}`).toLocaleString([], { weekday: "long", day: "numeric", month: "long", hour: "2-digit", minute: "2-digit", hour12: false }),
+        kind: "task",
+        isNew: true,
+        values: { planned_at: start, start_at: start, end_at: end, estimated_minutes: 60 },
+      });
+    }
+
+    async function saveItem(event) {
+      event.preventDefault();
+      const errorBox = document.getElementById("item-error");
+      errorBox.textContent = "";
+      const title = document.getElementById("item-title").value.trim();
+      try {
+        if (editing.kind === "task") {
+          const estimate = document.getElementById("item-estimate").value;
+          const body = {
+            title,
+            due_at: document.getElementById("item-due").value || null,
+            planned_at: document.getElementById("item-planned").value || null,
+            ...(estimate ? { estimated_minutes: Number(estimate) } : {}),
+          };
+          if (editing.isNew) {
+            await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+            showToast("Task added.");
+          } else {
+            await api(`/api/tasks/${editing.id}`, { method: "PATCH", body: JSON.stringify(body) });
+            showToast("Task updated.");
+          }
+        } else {
+          const body = {
+            title,
+            start_at: document.getElementById("item-start").value,
+            end_at: document.getElementById("item-end").value,
+          };
+          if (editing.isNew) {
+            await api("/api/events", { method: "POST", body: JSON.stringify(body) });
+            showToast("Event added.");
+          } else {
+            await api(`/api/events/${encodeURIComponent(editing.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+            showToast("Event updated.");
+          }
+        }
+        itemDialog.close();
+        await refreshTasks();
+      } catch (error) {
+        errorBox.textContent = error.message;
+      }
+    }
+
+    document.getElementById("item-form").addEventListener("submit", saveItem);
+    document.getElementById("item-close").addEventListener("click", () => itemDialog.close());
+    document.getElementById("kind-task").addEventListener("click", () => setItemKind("task"));
+    document.getElementById("kind-event").addEventListener("click", () => setItemKind("event"));
+    document.getElementById("item-unpin").addEventListener("click", async () => {
+      try {
+        await api(`/api/tasks/${editing.id}`, { method: "PATCH", body: JSON.stringify({ planned_at: null }) });
+        itemDialog.close();
+        showToast("Daybook will plan this task for you again.");
+        await refreshTasks();
+      } catch (error) { document.getElementById("item-error").textContent = error.message; }
+    });
+    document.getElementById("item-done").addEventListener("click", async () => {
+      try {
+        await api(`/api/tasks/${editing.id}`, { method: "PATCH", body: JSON.stringify({ completed: true }) });
+        itemDialog.close();
+        showToast("Nice! Task marked done.");
+        await refreshTasks();
+      } catch (error) { document.getElementById("item-error").textContent = error.message; }
+    });
+    document.getElementById("item-delete").addEventListener("click", async () => {
+      const what = editing.kind === "task" ? "task" : "event";
+      if (!window.confirm(`Delete the ${what} “${editing.title}”?`)) return;
+      try {
+        const path = editing.kind === "task" ? `/api/tasks/${editing.id}` : `/api/events/${encodeURIComponent(editing.id)}`;
+        await api(path, { method: "DELETE" });
+        itemDialog.close();
+        showToast(`Deleted “${editing.title}”.`);
+        await refreshTasks();
+      } catch (error) { document.getElementById("item-error").textContent = error.message; }
+    });
 
     function setCalendarView(view) {
       const week = view === "week";

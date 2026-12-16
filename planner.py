@@ -55,11 +55,27 @@ def initialize_database(db_path=DEFAULT_DB_PATH):
             )
             """
         )
-        # Upgrade older databases: add the estimated-time column if missing.
+        # Upgrade older databases: add newer columns if missing.
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(tasks)")}
         if "estimated_minutes" not in columns:
             connection.execute("ALTER TABLE tasks ADD COLUMN estimated_minutes INTEGER")
+        if "planned_at" not in columns:
+            # When the user pinned the task in the week plan (local time).
+            connection.execute("ALTER TABLE tasks ADD COLUMN planned_at TEXT")
         connection.commit()
+
+
+def _local_iso(value, label):
+    """Validate a local date/time string and return it as 'YYYY-MM-DDTHH:MM'."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Enter a valid {label}.")
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError as error:
+        raise ValueError(f"Enter a valid {label}.") from error
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed.isoformat(timespec="minutes")
 
 
 def validate_estimate(minutes):
@@ -110,7 +126,7 @@ def get_task(task_id, db_path=DEFAULT_DB_PATH):
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         row = connection.execute(
-            "SELECT id, title, due_at, completed, estimated_minutes FROM tasks WHERE id = ?",
+            "SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     return _task_dict(row) if row else None
@@ -123,6 +139,7 @@ def _task_dict(row):
         "due_at": row["due_at"],
         "completed": bool(row["completed"]),
         "estimated_minutes": row["estimated_minutes"],
+        "planned_at": row["planned_at"],
     }
 
 
@@ -133,12 +150,18 @@ def update_task(
     clear_deadline=False,
     db_path=DEFAULT_DB_PATH,
     estimated_minutes=None,
+    planned_at=None,
+    clear_plan=False,
 ):
-    """Change a task's title, deadline and/or estimated time.
+    """Change a task's title, deadline, estimated time and/or pinned time.
     Returns the task, or None if it doesn't exist."""
     task = get_task(task_id, db_path)
     if task is None:
         return None
+    if clear_plan:
+        task["planned_at"] = None
+    elif planned_at is not None:
+        task["planned_at"] = _local_iso(planned_at, "planned time")
     if estimated_minutes is not None:
         task["estimated_minutes"] = validate_estimate(estimated_minutes)
     if title is not None:
@@ -156,11 +179,99 @@ def update_task(
             raise ValueError("Enter a valid deadline.") from error
     with closing(_connect(db_path)) as connection:
         connection.execute(
-            "UPDATE tasks SET title = ?, due_at = ?, estimated_minutes = ? WHERE id = ?",
-            (task["title"], task["due_at"], task["estimated_minutes"], task_id),
+            "UPDATE tasks SET title = ?, due_at = ?, estimated_minutes = ?, planned_at = ? WHERE id = ?",
+            (task["title"], task["due_at"], task["estimated_minutes"], task["planned_at"], task_id),
         )
         connection.commit()
     return get_task(task_id, db_path)
+
+
+# ---------------------------------------------------------------------------
+# The user's own events (provider "local"). Sample events ("demo") can be
+# edited the same way; synced calendars (Canvas, Outlook, feeds) are read-only.
+# ---------------------------------------------------------------------------
+
+EDITABLE_EVENT_PROVIDERS = ("local", "demo")
+
+
+def _event_times(start_at, end_at):
+    start = _local_iso(start_at, "start time")
+    end = _local_iso(end_at, "end time")
+    if end <= start:
+        raise ValueError("The end time must be after the start time.")
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > timedelta(days=1):
+        raise ValueError("Events can be at most 24 hours long.")
+    to_utc = lambda value: datetime.fromisoformat(value).astimezone().astimezone(timezone.utc).isoformat()
+    return to_utc(start), to_utc(end)
+
+
+def _event_title(title):
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError("An event title is required.")
+    if len(title.strip()) > 200:
+        raise ValueError("Event titles must be 200 characters or fewer.")
+    return title.strip()
+
+
+def add_local_event(title, start_at, end_at, db_path=DEFAULT_DB_PATH):
+    import uuid
+
+    title = _event_title(title)
+    start, end = _event_times(start_at, end_at)
+    initialize_database(db_path)
+    event_id = "local-" + uuid.uuid4().hex[:12]
+    with closing(_connect(db_path)) as connection:
+        connection.execute(
+            "INSERT INTO calendar_events (provider, event_id, title, start_at, end_at, location, web_url) "
+            "VALUES ('local', ?, ?, ?, ?, '', '')",
+            (event_id, title, start, end),
+        )
+        connection.commit()
+    return event_id
+
+
+def _editable_event(connection, event_id):
+    placeholders = ",".join("?" * len(EDITABLE_EVENT_PROVIDERS))
+    return connection.execute(
+        f"SELECT provider, title, start_at, end_at FROM calendar_events "
+        f"WHERE event_id = ? AND provider IN ({placeholders})",
+        (event_id, *EDITABLE_EVENT_PROVIDERS),
+    ).fetchone()
+
+
+def update_local_event(event_id, title=None, start_at=None, end_at=None, db_path=DEFAULT_DB_PATH):
+    """Change one of the user's own (or sample) events. Returns False if it
+    doesn't exist or comes from a synced, read-only calendar."""
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        row = _editable_event(connection, event_id)
+        if row is None:
+            return False
+        new_title = _event_title(title) if title is not None else row["title"]
+        if start_at is None or end_at is None:
+            raise ValueError("Send both the start and end time.")
+        start, end = _event_times(start_at, end_at)
+        connection.execute(
+            "UPDATE calendar_events SET title = ?, start_at = ?, end_at = ? "
+            "WHERE event_id = ? AND provider = ?",
+            (new_title, start, end, event_id, row["provider"]),
+        )
+        connection.commit()
+    return True
+
+
+def delete_local_event(event_id, db_path=DEFAULT_DB_PATH):
+    initialize_database(db_path)
+    with closing(_connect(db_path)) as connection:
+        row = _editable_event(connection, event_id)
+        if row is None:
+            return False
+        connection.execute(
+            "DELETE FROM calendar_events WHERE event_id = ? AND provider = ?",
+            (event_id, row["provider"]),
+        )
+        connection.commit()
+    return True
 
 
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -257,7 +368,7 @@ def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None, days=7):
         raise ValueError("Unknown task lookup scope.")
 
     query = (
-        "SELECT id, title, due_at, completed, estimated_minutes FROM tasks WHERE "
+        "SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks WHERE "
         + " AND ".join(conditions)
         + " ORDER BY due_at IS NULL, due_at, id"
     )
@@ -271,7 +382,7 @@ def list_tasks(db_path=DEFAULT_DB_PATH):
     with closing(_connect(db_path)) as connection:
         rows = connection.execute(
             """
-            SELECT id, title, due_at, completed, estimated_minutes FROM tasks
+            SELECT id, title, due_at, completed, estimated_minutes, planned_at FROM tasks
             ORDER BY completed, due_at IS NULL, due_at, id
             """
         ).fetchall()
