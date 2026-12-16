@@ -142,6 +142,30 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(_answer(events), "One task is overdue.")
         self.assertNotIn("list_tasks", _answer(events))
 
+    def test_announced_but_missing_tool_call_is_nudged(self):
+        # Reproduces a real reply: the model described the call instead of making it.
+        client = FakeClient(
+            [_chunk("Sure, let's start by listing your upcoming tasks. I'll call "
+                    "`list_tasks` with a scope of 'upcoming' to get the details.")],
+            [_chunk(tool_calls=[("list_tasks", {"scope": "all"})])],
+            [_chunk("Start with #1 Submit report.")],
+        )
+        events = _run(client, "Help me pick a task", self.db_path)
+        reset_at = events.index({"type": "reset"})
+        answer_after_reset = "".join(
+            e["text"] for e in events[reset_at:] if e["type"] == "token"
+        )
+        self.assertEqual(answer_after_reset, "Start with #1 Submit report.")
+        sent = [m["content"] for m in client.calls[-1]["messages"]]
+        self.assertIn(agent.NUDGE, sent)
+        self.assertEqual(len(client.calls), 3)
+
+    def test_normal_answer_is_not_nudged(self):
+        client = FakeClient([_chunk("You're welcome! Good luck with your day.")])
+        events = _run(client, "thanks", self.db_path)
+        self.assertNotIn({"type": "reset"}, events)
+        self.assertEqual(len(client.calls), 1)
+
     def test_json_that_is_not_a_tool_call_is_shown_as_the_answer(self):
         client = FakeClient([_chunk('{"note": "hi"}')])
         self.assertEqual(_answer(_run(client, db_path=self.db_path)), '{"note": "hi"}')

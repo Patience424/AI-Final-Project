@@ -55,10 +55,29 @@ def initialize_database(db_path=DEFAULT_DB_PATH):
             )
             """
         )
+        # Upgrade older databases: add the estimated-time column if missing.
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(tasks)")}
+        if "estimated_minutes" not in columns:
+            connection.execute("ALTER TABLE tasks ADD COLUMN estimated_minutes INTEGER")
         connection.commit()
 
 
-def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH):
+def validate_estimate(minutes):
+    """An estimated duration in minutes (5 min to 24 h), or None for 'unknown'."""
+    if minutes is None or minutes == "":
+        return None
+    if isinstance(minutes, bool):
+        raise ValueError("Enter the estimated time in minutes.")
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError):
+        raise ValueError("Enter the estimated time in minutes.") from None
+    if not 5 <= minutes <= 24 * 60:
+        raise ValueError("Estimated time must be between 5 minutes and 24 hours.")
+    return minutes
+
+
+def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH, estimated_minutes=None):
     if not isinstance(title, str):
         raise ValueError("A task title is required.")
     title = title.strip()
@@ -75,12 +94,13 @@ def create_task(title, due_at=None, db_path=DEFAULT_DB_PATH):
             raise ValueError("Enter a valid deadline.") from error
     else:
         due_at = None
+    estimated_minutes = validate_estimate(estimated_minutes)
 
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         cursor = connection.execute(
-            "INSERT INTO tasks (title, due_at, created_at) VALUES (?, ?, ?)",
-            (title, due_at, datetime.now().isoformat(timespec="seconds")),
+            "INSERT INTO tasks (title, due_at, created_at, estimated_minutes) VALUES (?, ?, ?, ?)",
+            (title, due_at, datetime.now().isoformat(timespec="seconds"), estimated_minutes),
         )
         connection.commit()
         return get_task(cursor.lastrowid, db_path)
@@ -90,7 +110,7 @@ def get_task(task_id, db_path=DEFAULT_DB_PATH):
     initialize_database(db_path)
     with closing(_connect(db_path)) as connection:
         row = connection.execute(
-            "SELECT id, title, due_at, completed FROM tasks WHERE id = ?",
+            "SELECT id, title, due_at, completed, estimated_minutes FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
     return _task_dict(row) if row else None
@@ -102,14 +122,25 @@ def _task_dict(row):
         "title": row["title"],
         "due_at": row["due_at"],
         "completed": bool(row["completed"]),
+        "estimated_minutes": row["estimated_minutes"],
     }
 
 
-def update_task(task_id, title=None, due_at=None, clear_deadline=False, db_path=DEFAULT_DB_PATH):
-    """Change a task's title and/or deadline. Returns the task, or None if it doesn't exist."""
+def update_task(
+    task_id,
+    title=None,
+    due_at=None,
+    clear_deadline=False,
+    db_path=DEFAULT_DB_PATH,
+    estimated_minutes=None,
+):
+    """Change a task's title, deadline and/or estimated time.
+    Returns the task, or None if it doesn't exist."""
     task = get_task(task_id, db_path)
     if task is None:
         return None
+    if estimated_minutes is not None:
+        task["estimated_minutes"] = validate_estimate(estimated_minutes)
     if title is not None:
         if not isinstance(title, str) or not title.strip():
             raise ValueError("A task title can't be empty.")
@@ -125,8 +156,8 @@ def update_task(task_id, title=None, due_at=None, clear_deadline=False, db_path=
             raise ValueError("Enter a valid deadline.") from error
     with closing(_connect(db_path)) as connection:
         connection.execute(
-            "UPDATE tasks SET title = ?, due_at = ? WHERE id = ?",
-            (task["title"], task["due_at"], task_id),
+            "UPDATE tasks SET title = ?, due_at = ?, estimated_minutes = ? WHERE id = ?",
+            (task["title"], task["due_at"], task["estimated_minutes"], task_id),
         )
         connection.commit()
     return get_task(task_id, db_path)
@@ -226,7 +257,7 @@ def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None, days=7):
         raise ValueError("Unknown task lookup scope.")
 
     query = (
-        "SELECT id, title, due_at, completed FROM tasks WHERE "
+        "SELECT id, title, due_at, completed, estimated_minutes FROM tasks WHERE "
         + " AND ".join(conditions)
         + " ORDER BY due_at IS NULL, due_at, id"
     )
@@ -240,7 +271,7 @@ def list_tasks(db_path=DEFAULT_DB_PATH):
     with closing(_connect(db_path)) as connection:
         rows = connection.execute(
             """
-            SELECT id, title, due_at, completed FROM tasks
+            SELECT id, title, due_at, completed, estimated_minutes FROM tasks
             ORDER BY completed, due_at IS NULL, due_at, id
             """
         ).fetchall()
@@ -354,7 +385,7 @@ def _post_ollama(payload):
         method="POST",
     )
     try:
-        with urlopen(request, timeout=120) as response:
+        with urlopen(request, timeout=300) as response:
             result = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
@@ -480,7 +511,7 @@ def build_planning_context(tasks, events, now):
     )
 
 
-def answer_question(question, db_path=DEFAULT_DB_PATH, now=None):
+def answer_question(question, db_path=DEFAULT_DB_PATH, now=None, model=None):
     scope = _scope_for_question(question)
     tasks = get_saved_tasks(scope, db_path)
     events = get_calendar_events(scope, db_path)
@@ -508,7 +539,7 @@ def answer_question(question, db_path=DEFAULT_DB_PATH, now=None):
     )
     return _post_ollama(
         {
-            "model": MODEL,
+            "model": model or MODEL,
             "stream": False,
             "options": {"temperature": 0.2},
             "messages": [

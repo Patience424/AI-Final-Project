@@ -85,6 +85,10 @@ TOOLS = [
         {
             "title": {"type": "string", "description": "Short task title."},
             "deadline": {"type": "string", "description": "Optional. " + DEADLINE_HELP},
+            "estimated_minutes": {
+                "type": "integer",
+                "description": "Optional. How long the task will take, in minutes.",
+            },
         },
         ["title"],
     ),
@@ -105,6 +109,10 @@ TOOLS = [
             "task_title": {"type": "string", "description": CONFIRM_HELP},
             "title": {"type": "string", "description": "Optional new title."},
             "deadline": {"type": "string", "description": "Optional new deadline. " + DEADLINE_HELP},
+            "estimated_minutes": {
+                "type": "integer",
+                "description": "Optional new estimate of how long the task takes, in minutes.",
+            },
             "remove_deadline": {
                 "type": "boolean",
                 "description": "Set true to remove the task's deadline.",
@@ -191,7 +199,17 @@ def _confirmed_task(arguments, db_path):
 
 
 def _task_line(task, now):
-    return f"#{task['id']} {task['title']}: {planner.describe_deadline(task['due_at'], now)}"
+    line = f"#{task['id']} {task['title']}: {planner.describe_deadline(task['due_at'], now)}"
+    if task.get("estimated_minutes"):
+        line += f" (takes about {_duration(task['estimated_minutes'])})"
+    return line
+
+
+def _duration(minutes):
+    hours, rest = divmod(int(minutes), 60)
+    if hours and rest:
+        return f"{hours} h {rest} min"
+    return f"{hours} h" if hours else f"{rest} min"
 
 
 def tool_list_tasks(arguments, db_path, now):
@@ -232,7 +250,9 @@ def tool_add_task(arguments, db_path, now):
         return "Error: a task title is required."
     deadline = arguments.get("deadline")
     due_at = planner.parse_deadline(deadline, now) if deadline else None
-    task = planner.create_task(title, due_at, db_path)
+    task = planner.create_task(
+        title, due_at, db_path, estimated_minutes=arguments.get("estimated_minutes")
+    )
     return f"Added task {_task_line(task, now)}"
 
 
@@ -254,6 +274,7 @@ def tool_update_task(arguments, db_path, now):
         due_at=due_at,
         clear_deadline=bool(arguments.get("remove_deadline")),
         db_path=db_path,
+        estimated_minutes=arguments.get("estimated_minutes") or None,
     )
     if task is None:
         return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
@@ -427,6 +448,27 @@ def _stream_round(client, model, messages, use_tools):
     yield ("message", content, tool_calls)
 
 
+NUDGE = (
+    "You described a tool call but didn't make it. Call the tool now using the "
+    "tool-calling function, then answer my question from its result."
+)
+_ANNOUNCE_PATTERN = re.compile(
+    r"\b(i'll|i will|let me|let's|i am going to|i'm going to)\b[^.!?\n]{0,60}"
+    r"\b(call|check|look|list|fetch|retrieve|get|see|review)\b",
+    re.IGNORECASE,
+)
+
+
+def _announces_tool(content):
+    """True when a reply talks about using a tool instead of answering, e.g.
+    "I'll call `list_tasks` with scope 'upcoming'" or "Let me check your tasks"."""
+    if not content:
+        return False
+    if any(name in content for name in TOOL_FUNCTIONS):
+        return True
+    return bool(_ANNOUNCE_PATTERN.search(content)) and len(content) < 400
+
+
 def _tool_calls_from_text(content):
     """Some small models write a tool call as JSON text instead of using the
     tool-calling API. Recover those calls when the text clearly is one."""
@@ -455,6 +497,7 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     {"type": "status", "text": …}    what the agent is doing
     {"type": "token", "text": …}     part of the answer (streamed)
     {"type": "tasks_changed"}        a tool changed the task list
+    {"type": "reset"}                discard the answer text shown so far
     {"type": "done"}                 finished
     {"type": "error", "text": …}     a friendly error; nothing crashed
     """
@@ -467,6 +510,8 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     try:
         client = client or _client()
         answered = False
+        used_tool = False
+        nudged = False
         for _ in range(MAX_TOOL_ROUNDS):
             content, tool_calls = "", []
             for event in _stream_round(client, model, messages, use_tools=True):
@@ -475,6 +520,16 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
                     yield {"type": "token", "text": event[1]}
                 else:
                     content, tool_calls = event[1], event[2]
+            if not tool_calls and not used_tool and not nudged and _announces_tool(content):
+                # The model described a tool call in words instead of making it
+                # ("I'll call list_tasks…"). Hide that text and ask it to act.
+                nudged = True
+                answered = False
+                yield {"type": "reset"}
+                yield {"type": "status", "text": "Checking your planner…"}
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": NUDGE})
+                continue
             if not tool_calls:
                 if not answered:
                     yield {"type": "token", "text": "Sorry, I couldn't come up with an answer. Please try asking differently."}
@@ -490,6 +545,7 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
                     ],
                 }
             )
+            used_tool = True
             for call in tool_calls:
                 yield {"type": "status", "text": TOOL_STATUS.get(call["name"], "Working…")}
                 result = execute_tool(call["name"], call["arguments"], db_path, now)
@@ -510,7 +566,7 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
         # pre-loaded-context answer still works.
         yield {"type": "status", "text": f"{model} can't use tools; answering from your saved tasks…"}
         try:
-            yield {"type": "token", "text": planner.answer_question(question, db_path, now=now)}
+            yield {"type": "token", "text": planner.answer_question(question, db_path, now=now, model=model)}
             yield {"type": "done"}
         except OllamaError as error:
             yield {"type": "error", "text": str(error)}

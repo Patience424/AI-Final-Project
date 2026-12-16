@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from agent import run_agent
+from scheduler import build_week_plan
 from planner import (
     DEFAULT_DB_PATH,
     MODEL,
@@ -13,6 +14,8 @@ from planner import (
     check_ollama,
     create_task,
     delete_task,
+    get_task,
+    update_task,
     list_tasks,
     set_task_completed,
 )
@@ -113,6 +116,8 @@ class PlannerHandler(BaseHTTPRequestHandler):
             self.wfile.write(page)
         elif path == "/api/tasks":
             self._send_json({"tasks": list_tasks(self.db_path)})
+        elif path == "/api/plan":
+            self._send_json(build_week_plan(self.db_path))
         elif path == "/api/health":
             self._send_json(check_ollama())
         elif path == "/api/calendars/status":
@@ -142,6 +147,7 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     data.get("title", ""),
                     data.get("due_at"),
                     self.db_path,
+                    estimated_minutes=data.get("estimated_minutes"),
                 )
                 self._send_json({"task": task}, 201)
             elif path == "/api/chat":
@@ -183,10 +189,20 @@ class PlannerHandler(BaseHTTPRequestHandler):
             return
         try:
             data = self._read_json()
-            completed = data.get("completed")
-            if not isinstance(completed, bool):
-                raise ValueError("Choose whether the task is complete.")
-            task = set_task_completed(task_id, completed, self.db_path)
+            if "completed" not in data and "estimated_minutes" not in data:
+                raise ValueError("Nothing to change.")
+            task = get_task(task_id, self.db_path)
+            if task is not None and "estimated_minutes" in data:
+                task = update_task(
+                    task_id,
+                    estimated_minutes=data["estimated_minutes"],
+                    db_path=self.db_path,
+                )
+            if task is not None and "completed" in data:
+                completed = data.get("completed")
+                if not isinstance(completed, bool):
+                    raise ValueError("Choose whether the task is complete.")
+                task = set_task_completed(task_id, completed, self.db_path)
             if task is None:
                 self._send_json({"error": "Task not found."}, 404)
             else:

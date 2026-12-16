@@ -19,6 +19,8 @@
       --shadow: 0 16px 48px rgba(43, 46, 37, .06);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    select { font: inherit; }
     body {
       margin: 0;
       background: var(--canvas);
@@ -133,6 +135,48 @@
     .provider-status.connected { color: var(--green); background: var(--green-soft); border-color: #dce8dc; }
     .provider-status.error { color: #963e2b; background: #fbefeb; border-color: #f0d7cf; }
     .calendar-list { display: grid; gap: 8px; }
+    .calendar-list[hidden], .week-wrap[hidden] { display: none; }
+    .view-toggle { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+    .view-toggle button { border: 0; background: var(--paper); color: var(--muted); padding: 7px 11px; font-size: 12px; font-weight: 600; }
+    .view-toggle button[aria-pressed="true"] { background: var(--green); color: white; }
+    /* Week planner */
+    .week-wrap { overflow-x: auto; margin-top: 4px; }
+    .week { min-width: 820px; display: grid; grid-template-columns: 46px repeat(7, minmax(0, 1fr)); }
+    .week-corner { border-bottom: 1px solid var(--line); }
+    .day-head { padding: 0 6px 9px; border-bottom: 1px solid var(--line); border-left: 1px solid #f0efe9; min-width: 0; }
+    .day-head.today .day-name { color: var(--green); }
+    .day-name { font-weight: 700; font-size: 13px; }
+    .day-load { display: flex; height: 6px; margin: 6px 0 5px; border-radius: 99px; background: #efeee8; overflow: hidden; }
+    .day-load span { display: block; height: 100%; }
+    .load-events { background: #8fb39a; }
+    .load-tasks { background: var(--orange); }
+    .day-load.over .load-tasks { background: #b4452b; }
+    .day-totals { color: var(--muted); font-size: 10.5px; line-height: 1.35; }
+    .all-day { margin-top: 5px; padding: 2px 6px; border-radius: 6px; background: #f3eee2; color: #6c5a35; font-size: 10.5px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hour-gutter { position: relative; }
+    .hour-label { position: absolute; right: 7px; transform: translateY(-50%); color: #a3a59c; font-size: 10px; }
+    .day-col { position: relative; border-left: 1px solid #f0efe9;
+      background-image: repeating-linear-gradient(to bottom, #f0efe9 0, #f0efe9 1px, transparent 1px, transparent var(--hour)); }
+    .day-col.today { background-color: #fbfbf6; }
+    .off-hours { position: absolute; left: 0; right: 0; background: rgba(120, 120, 110, .05); pointer-events: none; }
+    .block { position: absolute; padding: 3px 5px; border-radius: 6px; overflow: hidden; font-size: 10.5px; line-height: 1.25;
+      border-left: 3px solid; box-shadow: 0 1px 2px rgba(0,0,0,.05); cursor: default; }
+    .block strong { display: block; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .block .block-time { opacity: .8; white-space: nowrap; }
+    .block.block-event { background: #e6efe7; border-color: #5d8c69; color: #24402c; }
+    .block.block-task { background: #fbe9dd; border-color: var(--orange); color: #6a3416; }
+    .block.block-task.overdue { background: #f8dfd8; border-color: #b4452b; color: #6e2414; }
+    .block.block-task.no-estimate { border-style: dashed; }
+    .now-line { position: absolute; left: -1px; right: 0; height: 2px; background: #c84b31; z-index: 2; }
+    .now-line::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: #c84b31; }
+    .week-legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0 0; color: var(--muted); font-size: 11px; }
+    .legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+    .plan-warnings { margin-top: 12px; display: grid; gap: 6px; }
+    .plan-warning { padding: 8px 11px; border-radius: 9px; background: #fbefeb; color: #8a3a27; font-size: 12px; }
+    .estimate-select { border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--muted);
+      font-size: 11px; padding: 3px 4px; }
+    #task-estimate { border-radius: 10px; padding: 0 8px; font-size: 13px; color: var(--muted); }
     .calendar-event {
       display: grid; grid-template-columns: minmax(110px, 150px) minmax(0, 1fr) auto;
       align-items: center; gap: 14px; padding: 12px 10px;
@@ -213,6 +257,7 @@
           <div class="task-input-wrap">
             <input id="task-title" name="title" type="text" maxlength="200" placeholder="Add a task to your list…" aria-label="Task name" required>
             <input id="task-due" name="due_at" type="datetime-local" aria-label="Optional deadline">
+            <select id="task-estimate" class="estimate-select" aria-label="How long will it take?"></select>
           </div>
           <button class="primary" type="submit">Add task</button>
         </form>
@@ -241,15 +286,30 @@
       <section class="card calendar-card" aria-labelledby="calendar-heading">
         <div class="calendar-heading">
           <div>
-            <h2 id="calendar-heading">Your calendar</h2>
-            <div class="calendar-note">Events from the next 7 days · auto-syncs every 5 minutes</div>
+            <h2 id="calendar-heading">Your week</h2>
+            <div class="calendar-note">Calendar events plus your tasks, planned into free time before their deadlines · auto-syncs every 5 minutes</div>
           </div>
           <div class="calendar-heading-actions">
+            <div class="view-toggle" role="group" aria-label="Calendar view">
+              <button type="button" id="view-week" aria-pressed="true">Week plan</button>
+              <button type="button" id="view-list" aria-pressed="false">List</button>
+            </div>
             <button type="button" class="refresh-button" id="refresh-calendar">Sync now</button>
           </div>
         </div>
         <div id="calendar-statuses" class="calendar-statuses" aria-live="polite"></div>
-        <div id="calendar-list" class="calendar-list" aria-live="polite">
+        <div id="week-wrap" class="week-wrap">
+          <div id="week" class="week" aria-label="Week plan"></div>
+        </div>
+        <div id="week-legend" class="week-legend">
+          <span><span class="legend-swatch" style="background:#5d8c69"></span>Calendar event</span>
+          <span><span class="legend-swatch" style="background:var(--orange)"></span>Planned task time</span>
+          <span><span class="legend-swatch" style="background:#b4452b"></span>Overdue task</span>
+          <span>Dashed edge = no time estimate yet (planned as 1 h)</span>
+          <span id="working-hours"></span>
+        </div>
+        <div id="plan-warnings" class="plan-warnings" aria-live="polite"></div>
+        <div id="calendar-list" class="calendar-list" aria-live="polite" hidden>
           <div class="calendar-note">Checking your connected calendars…</div>
         </div>
       </section>
@@ -409,6 +469,22 @@
             await refreshTasks();
           } catch (error) { showToast(error.message); }
         });
+        if (!task.completed) {
+          const estimate = document.createElement("select");
+          estimate.className = "estimate-select";
+          estimate.setAttribute("aria-label", `How long ${task.title} will take`);
+          estimate.title = "How long will it take?";
+          fillEstimateSelect(estimate, task.estimated_minutes);
+          estimate.addEventListener("change", async () => {
+            try {
+              await api(`/api/tasks/${task.id}`, {
+                method: "PATCH", body: JSON.stringify({ estimated_minutes: Number(estimate.value) })
+              });
+              await refreshTasks();
+            } catch (error) { showToast(error.message); }
+          });
+          actions.append(estimate);
+        }
         actions.append(due, remove);
         row.append(checkbox, title, actions);
         taskList.append(row);
@@ -418,6 +494,244 @@
     async function refreshTasks() {
       const data = await api("/api/tasks");
       renderTasks(data.tasks);
+      refreshPlan().catch(error => showToast(error.message));
+    }
+
+    // ---- Estimated time -------------------------------------------------
+    const ESTIMATES = [15, 30, 45, 60, 90, 120, 180, 240, 360, 480, 600];
+
+    function formatMinutes(minutes) {
+      const hours = Math.floor(minutes / 60), rest = minutes % 60;
+      if (!hours) return `${rest} min`;
+      if (!rest) return `${hours} h`;
+      return rest === 30 ? `${hours}.5 h` : `${hours} h ${rest} min`;
+    }
+
+    function fillEstimateSelect(select, value) {
+      select.replaceChildren();
+      const options = [...ESTIMATES];
+      if (value && !options.includes(value)) options.push(value);
+      options.sort((a, b) => a - b);
+      if (!value) {
+        const blank = document.createElement("option");
+        blank.value = "";
+        blank.textContent = "Time?";
+        select.append(blank);
+      }
+      for (const minutes of options) {
+        const option = document.createElement("option");
+        option.value = minutes;
+        option.textContent = formatMinutes(minutes);
+        option.selected = minutes === value;
+        select.append(option);
+      }
+    }
+
+    // ---- Week plan --------------------------------------------------------
+    const HOUR_PX = 44;
+    const weekEl = document.getElementById("week");
+
+    function minutesOfDay(value) {
+      const date = new Date(value);
+      return date.getHours() * 60 + date.getMinutes();
+    }
+
+    function hhmm(value) {
+      return new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+    }
+
+    function layoutLanes(items) {
+      // Side-by-side lanes for overlapping items (like a normal calendar app).
+      items.sort((a, b) => a.start - b.start || b.end - a.end);
+      let cluster = [], lanes = [], clusterEnd = -1;
+      const finish = () => { for (const item of cluster) item.laneCount = lanes.length; };
+      for (const item of items) {
+        if (item.start >= clusterEnd && cluster.length) { finish(); cluster = []; lanes = []; }
+        let lane = lanes.findIndex(end => end <= item.start);
+        if (lane === -1) { lane = lanes.length; lanes.push(item.end); } else { lanes[lane] = item.end; }
+        item.lane = lane;
+        cluster.push(item);
+        clusterEnd = Math.max(clusterEnd, item.end);
+      }
+      if (cluster.length) finish();
+      return items;
+    }
+
+    function renderPlan(plan) {
+      const [startH] = plan.day_start.split(":").map(Number);
+      const [endH] = plan.day_end.split(":").map(Number);
+      let first = startH - 1, last = endH + 1;
+      for (const day of plan.days) {
+        for (const event of day.events) {
+          if (event.all_day) continue;
+          first = Math.min(first, Math.floor(minutesOfDay(event.start_at) / 60));
+          const endDay = event.end_at.slice(0, 10);
+          last = Math.max(last, endDay !== day.date ? 24 : Math.ceil(minutesOfDay(event.end_at) / 60));
+        }
+      }
+      first = Math.max(0, first);
+      last = Math.min(24, last);
+      const top = minutes => (minutes - first * 60) / 60 * HOUR_PX;
+      const windowMinutes = (endH - startH) * 60;
+      const todayIso = new Date().toLocaleDateString("en-CA");
+
+      weekEl.style.setProperty("--hour", `${HOUR_PX}px`);
+      weekEl.replaceChildren();
+      const corner = document.createElement("div");
+      corner.className = "week-corner";
+      weekEl.append(corner);
+
+      // Header: day name, load bar, totals, all-day events.
+      for (const day of plan.days) {
+        const head = document.createElement("div");
+        head.className = "day-head" + (day.date === todayIso ? " today" : "");
+        const date = new Date(day.date + "T12:00");
+        const name = document.createElement("div");
+        name.className = "day-name";
+        name.textContent = (day.date === todayIso ? "Today · " : "")
+          + date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+        const bar = document.createElement("div");
+        bar.className = "day-load";
+        const busy = day.event_minutes + day.task_minutes;
+        if (busy > windowMinutes) bar.classList.add("over");
+        const scale = Math.max(windowMinutes, busy);
+        for (const [cls, minutes] of [["load-events", day.event_minutes], ["load-tasks", day.task_minutes]]) {
+          const part = document.createElement("span");
+          part.className = cls;
+          part.style.width = `${minutes / scale * 100}%`;
+          bar.append(part);
+        }
+        bar.title = `${formatMinutes(busy || 0)} busy out of ${formatMinutes(windowMinutes)} planning time`;
+        const totals = document.createElement("div");
+        totals.className = "day-totals";
+        totals.textContent = `Tasks ${formatMinutes(day.task_minutes)} · Events ${formatMinutes(day.event_minutes)}`;
+        const free = document.createElement("div");
+        free.className = "day-totals";
+        free.textContent = `Free ${formatMinutes(day.free_minutes)}`;
+        head.append(name, bar, totals, free);
+        for (const event of day.events.filter(e => e.all_day)) {
+          const chip = document.createElement("div");
+          chip.className = "all-day";
+          chip.textContent = event.title;
+          chip.title = `All day: ${event.title}`;
+          head.append(chip);
+        }
+        weekEl.append(head);
+      }
+
+      // Body: hour labels + one column per day.
+      const height = (last - first) * HOUR_PX;
+      const gutter = document.createElement("div");
+      gutter.className = "hour-gutter";
+      gutter.style.height = `${height}px`;
+      for (let hour = first + 1; hour < last; hour++) {
+        const label = document.createElement("span");
+        label.className = "hour-label";
+        label.style.top = `${(hour - first) * HOUR_PX}px`;
+        label.textContent = `${String(hour).padStart(2, "0")}:00`;
+        gutter.append(label);
+      }
+      weekEl.append(gutter);
+
+      for (const day of plan.days) {
+        const col = document.createElement("div");
+        col.className = "day-col" + (day.date === todayIso ? " today" : "");
+        col.style.height = `${height}px`;
+        for (const [from, to] of [[first * 60, startH * 60], [endH * 60, last * 60]]) {
+          if (to <= from) continue;
+          const shade = document.createElement("div");
+          shade.className = "off-hours";
+          shade.style.top = `${top(from)}px`;
+          shade.style.height = `${(to - from) / 60 * HOUR_PX}px`;
+          col.append(shade);
+        }
+
+        const items = [];
+        for (const event of day.events) {
+          if (event.all_day) continue;
+          const start = minutesOfDay(event.start_at);
+          const end = event.end_at.slice(0, 10) !== day.date ? 24 * 60 : minutesOfDay(event.end_at);
+          items.push({ kind: "event", data: event, start, end: Math.max(end, start + 15) });
+        }
+        for (const block of day.blocks) {
+          items.push({ kind: "task", data: block, start: minutesOfDay(block.start_at), end: minutesOfDay(block.end_at) });
+        }
+        for (const item of layoutLanes(items)) {
+          const el = document.createElement("div");
+          const d = item.data;
+          el.className = `block block-${item.kind}`;
+          if (item.kind === "task") {
+            if (d.overdue) el.classList.add("overdue");
+            if (!d.estimated) el.classList.add("no-estimate");
+          }
+          const blockHeight = (item.end - item.start) / 60 * HOUR_PX;
+          el.style.top = `${top(Math.max(item.start, first * 60)) + 1}px`;
+          el.style.height = `${Math.max(blockHeight - 2, 14)}px`;
+          el.style.left = `calc(${item.lane / item.laneCount * 100}% + 2px)`;
+          el.style.width = `calc(${100 / item.laneCount}% - 4px)`;
+          const title = document.createElement("strong");
+          title.textContent = d.title + (item.kind === "task" && d.parts > 1 ? ` (${d.part}/${d.parts})` : "");
+          el.append(title);
+          const length = formatMinutes(item.end - item.start);
+          const timeText = `${hhmm(d.start_at)}–${hhmm(d.end_at)} · ${length}`;
+          if (blockHeight >= 30) {
+            const time = document.createElement("span");
+            time.className = "block-time";
+            time.textContent = timeText;
+            el.append(time);
+          }
+          let tip = `${d.title}\n${timeText}`;
+          if (item.kind === "task") {
+            if (d.parts > 1) tip += `\nPart ${d.part} of ${d.parts}`;
+            tip += d.overdue ? "\nOverdue" : (d.due_at ? `\nDeadline: ${new Date(d.due_at).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` : "\nNo deadline");
+            if (!d.estimated) tip += "\nNo time estimate yet: planned as 1 h";
+          } else {
+            tip += `\n${providerNames[d.provider] || (d.provider === "demo" ? "Sample data" : "Calendar")}`;
+            if (d.location) tip += ` · ${d.location}`;
+          }
+          el.title = tip;
+          col.append(el);
+        }
+
+        if (day.date === todayIso) {
+          const now = new Date();
+          const nowMinutes = now.getHours() * 60 + now.getMinutes();
+          if (nowMinutes > first * 60 && nowMinutes < last * 60) {
+            const line = document.createElement("div");
+            line.className = "now-line";
+            line.style.top = `${top(nowMinutes)}px`;
+            line.title = "Now";
+            col.append(line);
+          }
+        }
+        weekEl.append(col);
+      }
+
+      document.getElementById("working-hours").textContent =
+        `Tasks are planned between ${plan.day_start} and ${plan.day_end}`;
+      const warnings = document.getElementById("plan-warnings");
+      warnings.replaceChildren();
+      for (const warning of plan.warnings) {
+        const row = document.createElement("div");
+        row.className = "plan-warning";
+        row.textContent = `⚠ “${warning.title}” ${warning.message}`;
+        warnings.append(row);
+      }
+    }
+
+    async function refreshPlan() {
+      renderPlan(await api("/api/plan"));
+    }
+
+    function setCalendarView(view) {
+      const week = view === "week";
+      document.getElementById("view-week").setAttribute("aria-pressed", String(week));
+      document.getElementById("view-list").setAttribute("aria-pressed", String(!week));
+      document.getElementById("week-wrap").hidden = !week;
+      document.getElementById("week-legend").hidden = !week;
+      document.getElementById("plan-warnings").hidden = !week;
+      calendarList.hidden = week;
+      try { localStorage.setItem("daybook-view", view); } catch {}
     }
 
     function renderCalendar(data) {
@@ -489,6 +803,7 @@
       try {
         const data = await api("/api/calendars");
         renderCalendar(data);
+        refreshPlan().catch(error => showToast(error.message));
         await updateConnectionSettings();
       } finally {
         button.disabled = false;
@@ -542,13 +857,19 @@
       event.preventDefault();
       const titleInput = document.getElementById("task-title");
       const dueInput = document.getElementById("task-due");
+      const estimateInput = document.getElementById("task-estimate");
       try {
         await api("/api/tasks", {
           method: "POST",
-          body: JSON.stringify({ title: titleInput.value, due_at: dueInput.value || null })
+          body: JSON.stringify({
+            title: titleInput.value,
+            due_at: dueInput.value || null,
+            estimated_minutes: estimateInput.value ? Number(estimateInput.value) : null
+          })
         });
         titleInput.value = "";
         dueInput.value = "";
+        fillEstimateSelect(estimateInput, null);
         await refreshTasks();
         titleInput.focus();
         showToast("Task added.");
@@ -589,6 +910,10 @@
             pending.classList.remove("pending");
             pending.textContent = answer;
             pending.scrollIntoView({ block: "nearest" });
+          } else if (event.type === "reset") {
+            answer = "";
+            pending.classList.add("pending");
+            pending.textContent = "Thinking…";
           } else if (event.type === "tasks_changed") {
             refreshTasks().catch(() => {});
           } else if (event.type === "error") {
@@ -741,6 +1066,14 @@
 
     const today = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(new Date());
     document.getElementById("today-label").textContent = today.toUpperCase();
+    fillEstimateSelect(document.getElementById("task-estimate"), null);
+    document.getElementById("view-week").addEventListener("click", () => setCalendarView("week"));
+    document.getElementById("view-list").addEventListener("click", () => setCalendarView("list"));
+    let savedView = "week";
+    try { savedView = localStorage.getItem("daybook-view") || "week"; } catch {}
+    setCalendarView(savedView);
+    // Keep the "now" line and today's free time current.
+    setInterval(() => refreshPlan().catch(() => {}), 60 * 1000);
     refreshTasks().catch(error => showToast(error.message));
     refreshCalendar().catch(error => {
       calendarList.textContent = error.message;
