@@ -1,13 +1,15 @@
 import json
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from agent import run_agent
 from planner import (
     DEFAULT_DB_PATH,
     MODEL,
     OllamaError,
-    answer_question,
     check_ollama,
     create_task,
     delete_task,
@@ -28,7 +30,25 @@ from calendar_integrations import (
 
 
 STATIC_DIR = Path(__file__).with_name("static")
-MAX_BODY_SIZE = 16_384
+MAX_BODY_SIZE = 65_536
+CALENDAR_SYNC_INTERVAL = 5 * 60
+_last_calendar_sync = 0.0
+_calendar_sync_lock = threading.Lock()
+
+
+def _sync_calendars_if_stale(db_path):
+    """Refresh calendars before answering, but at most every 5 minutes, so a
+    question doesn't wait on Canvas/Outlook each time. Never blocks the answer
+    on a calendar error."""
+    global _last_calendar_sync
+    with _calendar_sync_lock:
+        if time.monotonic() - _last_calendar_sync < CALENDAR_SYNC_INTERVAL:
+            return
+        _last_calendar_sync = time.monotonic()
+    try:
+        sync_calendars(db_path)
+    except CalendarIntegrationError as error:
+        print("Calendar sync before chat failed:", error)
 
 
 class PlannerHandler(BaseHTTPRequestHandler):
@@ -57,6 +77,19 @@ class PlannerHandler(BaseHTTPRequestHandler):
         if not isinstance(value, dict):
             raise ValueError("Send a JSON object.")
         return value
+
+    def _stream_events(self, events):
+        """Send agent events as newline-delimited JSON while they happen."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            for event in events:
+                self.wfile.write((json.dumps(event) + "\n").encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the page was closed mid-answer
 
     def _local_origin(self):
         if self.headers.get("Host") != "127.0.0.1:8000":
@@ -117,10 +150,11 @@ class PlannerHandler(BaseHTTPRequestHandler):
                     raise ValueError("Enter a question for the assistant.")
                 if len(question) > 1000:
                     raise ValueError("Questions must be 1,000 characters or fewer.")
-                sync_calendars(self.db_path)
-                self._send_json(
-                    {"answer": answer_question(question, self.db_path)}
-                )
+                history = data.get("history")
+                if not isinstance(history, list):
+                    history = []
+                _sync_calendars_if_stale(self.db_path)
+                self._stream_events(run_agent(question, history, self.db_path))
             elif path == "/api/calendars/canvas":
                 result = configure_canvas(data.get("token"), self.db_path)
                 self._send_json({"provider": result})

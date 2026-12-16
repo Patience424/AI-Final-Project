@@ -1,0 +1,533 @@
+"""Daybook's Ollama tool-calling agent.
+
+The model never sees the database directly. It calls the tools below, Python
+runs them against the local SQLite planner, and the results go back to the
+model as tool messages. Every step is guarded so a bad model reply, an unknown
+tool, malformed arguments or a stopped Ollama never crashes the app: the user
+always gets a readable message.
+"""
+
+import json
+import re
+from datetime import datetime, timedelta
+
+import planner
+from planner import DEFAULT_DB_PATH, MODEL, OLLAMA_URL, OllamaError
+
+MAX_TOOL_ROUNDS = 6
+MAX_HISTORY_MESSAGES = 8
+REQUEST_TIMEOUT = 300
+
+
+# --------------------------------------------------------------------------
+# Tool schemas (what the model sees)
+# --------------------------------------------------------------------------
+
+def _tool(name, description, properties=None, required=None):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties or {},
+                "required": required or [],
+            },
+        },
+    }
+
+
+CONFIRM_HELP = (
+    "The task's current title exactly as list_tasks showed it. Used to check that "
+    "the ID points to the task the user means."
+)
+DEADLINE_HELP = (
+    "Deadline as 'YYYY-MM-DD HH:MM' (preferred), or 'today', 'tomorrow', a "
+    "weekday, or 'in N days', optionally with a time like '6pm'."
+)
+
+TOOLS = [
+    _tool(
+        "list_tasks",
+        "Look up the user's open (not completed) tasks with their IDs and deadlines. "
+        "Call this before answering any question about tasks, deadlines or what to do.",
+        {
+            "scope": {
+                "type": "string",
+                "enum": ["today", "upcoming", "overdue", "all"],
+                "description": "today = due today, overdue or no deadline; upcoming = due "
+                "in the next `days` days; overdue = past deadline; all = every open task.",
+            },
+            "days": {
+                "type": "integer",
+                "description": "For scope 'upcoming': how many days ahead to look (default 7).",
+            },
+        },
+        ["scope"],
+    ),
+    _tool(
+        "list_calendar_events",
+        "Look up fixed calendar commitments (lectures, meetings, shifts) from the "
+        "user's connected calendars.",
+        {
+            "scope": {
+                "type": "string",
+                "enum": ["today", "upcoming"],
+                "description": "today = today only; upcoming = the next 7 days.",
+            }
+        },
+        ["scope"],
+    ),
+    _tool(
+        "add_task",
+        "Save a new task for the user. Only call this when the user asks to add a task.",
+        {
+            "title": {"type": "string", "description": "Short task title."},
+            "deadline": {"type": "string", "description": "Optional. " + DEADLINE_HELP},
+        },
+        ["title"],
+    ),
+    _tool(
+        "complete_task",
+        "Mark a task as done. Use the task ID and current title from list_tasks.",
+        {
+            "task_id": {"type": "integer", "description": "ID of the task."},
+            "task_title": {"type": "string", "description": CONFIRM_HELP},
+        },
+        ["task_id", "task_title"],
+    ),
+    _tool(
+        "update_task",
+        "Change a task's title or deadline. Use the task ID and current title from list_tasks.",
+        {
+            "task_id": {"type": "integer", "description": "ID of the task."},
+            "task_title": {"type": "string", "description": CONFIRM_HELP},
+            "title": {"type": "string", "description": "Optional new title."},
+            "deadline": {"type": "string", "description": "Optional new deadline. " + DEADLINE_HELP},
+            "remove_deadline": {
+                "type": "boolean",
+                "description": "Set true to remove the task's deadline.",
+            },
+        },
+        ["task_id", "task_title"],
+    ),
+    _tool(
+        "delete_task",
+        "Permanently delete a task. Only call this when the user explicitly asks to "
+        "delete or remove a task. Use the task ID and current title from list_tasks.",
+        {
+            "task_id": {"type": "integer", "description": "ID of the task."},
+            "task_title": {"type": "string", "description": CONFIRM_HELP},
+        },
+        ["task_id", "task_title"],
+    ),
+]
+
+TOOL_STATUS = {
+    "list_tasks": "Checking your tasks…",
+    "list_calendar_events": "Checking your calendar…",
+    "add_task": "Adding the task…",
+    "complete_task": "Marking the task done…",
+    "update_task": "Updating the task…",
+    "delete_task": "Deleting the task…",
+}
+CHANGING_TOOLS = {"add_task", "complete_task", "update_task", "delete_task"}
+
+
+# --------------------------------------------------------------------------
+# Tool implementations (what actually runs). They return text for the model
+# and never raise: errors come back as "Error: …" so the model can recover.
+# --------------------------------------------------------------------------
+
+def _int_arg(arguments, name):
+    value = arguments.get(name)
+    if isinstance(value, bool):
+        raise ValueError(f"'{name}' must be a task ID number.")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{name}' must be a task ID number from list_tasks.") from None
+
+
+_COMMON_WORDS = {"the", "and", "for", "with", "from", "this", "that", "task", "about", "week", "your", "my"}
+
+
+def _words(text):
+    return {
+        word
+        for word in re.findall(r"[a-z0-9]+", text.lower())
+        if len(word) >= 3 and word not in _COMMON_WORDS
+    }
+
+
+def _confirmed_task(arguments, db_path):
+    """Load the task by ID and check that the title the model gave matches it.
+
+    Small models sometimes guess an ID (e.g. on a follow-up like "delete it").
+    Refusing a mismatch stops them from changing or deleting the wrong task.
+    """
+    task_id = _int_arg(arguments, "task_id")
+    task = planner.get_task(task_id, db_path)
+    if task is None:
+        raise ValueError(f"there is no task #{task_id}. Call list_tasks to see the IDs.")
+    given = arguments.get("task_title")
+    if not isinstance(given, str) or not given.strip():
+        raise ValueError(
+            "task_title is required to confirm which task you mean. Call list_tasks "
+            "and pass the task's ID and title."
+        )
+    actual = task["title"]
+    if not (
+        given.strip().lower() in actual.lower()
+        or actual.lower() in given.strip().lower()
+        or _words(given) & _words(actual)
+    ):
+        raise ValueError(
+            f"task #{task_id} is '{actual}', not '{given.strip()}'. Nothing was "
+            "changed. Call list_tasks to find the right ID."
+        )
+    return task
+
+
+def _task_line(task, now):
+    return f"#{task['id']} {task['title']}: {planner.describe_deadline(task['due_at'], now)}"
+
+
+def tool_list_tasks(arguments, db_path, now):
+    scope = arguments.get("scope") or "all"
+    if scope not in ("today", "upcoming", "overdue", "all"):
+        return "Error: scope must be one of today, upcoming, overdue, all."
+    days = arguments.get("days") or 7
+    try:
+        days = max(1, min(int(days), 365))
+    except (TypeError, ValueError):
+        days = 7
+    tasks = planner.get_saved_tasks(scope, db_path, now, days=days)
+    if not tasks:
+        return f"No open tasks for scope '{scope}'."
+    lines = [_task_line(task, now) for task in tasks]
+    return f"Open tasks ({scope}), most urgent first:\n" + "\n".join(lines)
+
+
+def tool_list_calendar_events(arguments, db_path, now):
+    scope = arguments.get("scope") or "upcoming"
+    if scope not in ("today", "upcoming"):
+        scope = "upcoming"
+    events = planner.get_calendar_events(scope, db_path, now.astimezone())
+    if not events:
+        return f"No calendar events ({scope})."
+    lines = []
+    for event in events:
+        line = f"{planner.describe_event(event, now)}: {event['title']}"
+        if event.get("location"):
+            line += f" ({event['location']})"
+        lines.append(line)
+    return f"Calendar events ({scope}):\n" + "\n".join(lines)
+
+
+def tool_add_task(arguments, db_path, now):
+    title = arguments.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return "Error: a task title is required."
+    deadline = arguments.get("deadline")
+    due_at = planner.parse_deadline(deadline, now) if deadline else None
+    task = planner.create_task(title, due_at, db_path)
+    return f"Added task {_task_line(task, now)}"
+
+
+def tool_complete_task(arguments, db_path, now):
+    task_id = _confirmed_task(arguments, db_path)["id"]
+    task = planner.set_task_completed(task_id, True, db_path)
+    if task is None:
+        return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
+    return f"Marked task #{task_id} '{task['title']}' as done."
+
+
+def tool_update_task(arguments, db_path, now):
+    task_id = _confirmed_task(arguments, db_path)["id"]
+    deadline = arguments.get("deadline")
+    due_at = planner.parse_deadline(deadline, now) if deadline else None
+    task = planner.update_task(
+        task_id,
+        title=arguments.get("title") or None,
+        due_at=due_at,
+        clear_deadline=bool(arguments.get("remove_deadline")),
+        db_path=db_path,
+    )
+    if task is None:
+        return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
+    return f"Updated task {_task_line(task, now)}"
+
+
+def tool_delete_task(arguments, db_path, now):
+    task = _confirmed_task(arguments, db_path)
+    task_id = task["id"]
+    if not planner.delete_task(task_id, db_path):
+        return f"Error: there is no task #{task_id}. Call list_tasks to see the IDs."
+    return f"Deleted task #{task_id} '{task['title']}'."
+
+
+TOOL_FUNCTIONS = {
+    "list_tasks": tool_list_tasks,
+    "list_calendar_events": tool_list_calendar_events,
+    "add_task": tool_add_task,
+    "complete_task": tool_complete_task,
+    "update_task": tool_update_task,
+    "delete_task": tool_delete_task,
+}
+
+
+def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None):
+    """Run one tool call safely and return its text result."""
+    now = now or datetime.now()
+    function = TOOL_FUNCTIONS.get(name)
+    if function is None:
+        return f"Error: unknown tool '{name}'. Available tools: {', '.join(TOOL_FUNCTIONS)}."
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except json.JSONDecodeError:
+            return "Error: the tool arguments were not valid JSON."
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "Error: the tool arguments must be a JSON object."
+    try:
+        return function(arguments, db_path, now)
+    except ValueError as error:
+        return f"Error: {error}"
+    except Exception as error:  # last line of defence: the demo must not crash
+        print(f"Tool {name} failed:", repr(error))
+        return f"Error: the {name} tool failed unexpectedly. Try again or ask differently."
+
+
+# --------------------------------------------------------------------------
+# Prompt and history
+# --------------------------------------------------------------------------
+
+def build_system_prompt(now):
+    week = ", ".join(
+        f"{(now + timedelta(days=offset)):%a} = {(now + timedelta(days=offset)):%Y-%m-%d}"
+        for offset in range(7)
+    )
+    return (
+        "You are Daybook, a concise, supportive daily-planning assistant that runs "
+        "locally on the user's computer.\n"
+        f"Right now it is {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}. "
+        f"The next 7 days are: {week}.\n\n"
+        "Rules:\n"
+        "- Always use the tools to read or change tasks and calendar events. Never "
+        "answer from memory and never invent tasks, events or deadlines.\n"
+        "- Tool results already state deadlines in plain words (e.g. 'OVERDUE by 1 "
+        "day', 'due tomorrow at 10:00'). Repeat that wording; don't recalculate dates.\n"
+        "- OVERDUE tasks are the most urgent. Calendar events are fixed commitments, "
+        "not tasks.\n"
+        "- When asked what to start with, pick ONE task and explain why in one or "
+        "two sentences.\n"
+        "- Only add, change, complete or delete tasks when the user asks you to. "
+        "Before changing one, call list_tasks in this turn to get its exact ID and "
+        "title; never guess an ID. Confirm what you changed.\n"
+        "- When you mention a task, include its ID, e.g. '#12 Pay phone bill'.\n"
+        "- Don't announce that you are going to use a tool; just use it.\n"
+        "- Keep answers short: a few sentences or a short list."
+    )
+
+
+def trim_history(history):
+    """Keep the last few user/assistant text turns so the context stays small."""
+    cleaned = []
+    for message in history or []:
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            cleaned.append({"role": role, "content": content.strip()[:2000]})
+    return cleaned[-MAX_HISTORY_MESSAGES:]
+
+
+# --------------------------------------------------------------------------
+# Talking to Ollama
+# --------------------------------------------------------------------------
+
+def _client():
+    import ollama
+
+    return ollama.Client(host=OLLAMA_URL, timeout=REQUEST_TIMEOUT)
+
+
+class ToolsNotSupported(OllamaError):
+    pass
+
+
+def _friendly_ollama_error(error, model):
+    text = str(error)
+    if "does not support tools" in text:
+        return ToolsNotSupported(f"The model {model} does not support tool calling.")
+    if "not found" in text and "model" in text:
+        return OllamaError(
+            f"The model {model} isn't installed. Run: ollama pull {model}"
+        )
+    return OllamaError("Ollama returned an error: " + text[:300])
+
+
+def _stream_round(client, model, messages, use_tools):
+    """One model call. Yields ('token', text) while streaming and finally
+    ('message', content, tool_calls)."""
+    import httpx
+    import ollama
+
+    content_parts = []
+    tool_calls = []
+    holding = None  # buffer replies that look like JSON tool calls typed as text
+    try:
+        stream = client.chat(
+            model=model,
+            messages=messages,
+            tools=TOOLS if use_tools else None,
+            stream=True,
+            options={"temperature": 0.2},
+            keep_alive="30m",
+        )
+        for chunk in stream:
+            message = chunk.message
+            for call in message.tool_calls or []:
+                tool_calls.append(
+                    {"name": call.function.name, "arguments": call.function.arguments}
+                )
+            piece = message.content or ""
+            if not piece:
+                continue
+            content_parts.append(piece)
+            if holding is None:
+                so_far = "".join(content_parts).lstrip()
+                if not so_far:
+                    continue
+                holding = so_far.startswith(("{", "[", "```"))
+                if not holding:
+                    yield ("token", so_far)
+            elif not holding:
+                yield ("token", piece)
+    except ollama.ResponseError as error:
+        raise _friendly_ollama_error(error, model) from error
+    except (httpx.ConnectError, ConnectionError) as error:
+        raise OllamaError(
+            "Can't reach Ollama. Start the Ollama app and try again."
+        ) from error
+    except httpx.TimeoutException as error:
+        raise OllamaError(
+            "The model took too long to answer. Try again; the first answer after "
+            "starting is slower while the model loads."
+        ) from error
+    content = "".join(content_parts).strip()
+    if holding and not tool_calls:
+        tool_calls = _tool_calls_from_text(content)
+        if not tool_calls:
+            yield ("token", content)  # it was a normal answer after all
+    yield ("message", content, tool_calls)
+
+
+def _tool_calls_from_text(content):
+    """Some small models write a tool call as JSON text instead of using the
+    tool-calling API. Recover those calls when the text clearly is one."""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    items = data if isinstance(data, list) else [data]
+    calls = []
+    for item in items:
+        if not isinstance(item, dict):
+            return []
+        function = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = function.get("name")
+        arguments = function.get("arguments", function.get("parameters", {}))
+        if name not in TOOL_FUNCTIONS:
+            return []
+        calls.append({"name": name, "arguments": arguments})
+    return calls
+
+
+def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=None, client=None):
+    """Answer a question with tool calling. Yields events for the web page:
+
+    {"type": "status", "text": …}    what the agent is doing
+    {"type": "token", "text": …}     part of the answer (streamed)
+    {"type": "tasks_changed"}        a tool changed the task list
+    {"type": "done"}                 finished
+    {"type": "error", "text": …}     a friendly error; nothing crashed
+    """
+    now = now or datetime.now()
+    model = model or MODEL
+    messages = [{"role": "system", "content": build_system_prompt(now)}]
+    messages += trim_history(history)
+    messages.append({"role": "user", "content": question.strip()})
+
+    try:
+        client = client or _client()
+        answered = False
+        for _ in range(MAX_TOOL_ROUNDS):
+            content, tool_calls = "", []
+            for event in _stream_round(client, model, messages, use_tools=True):
+                if event[0] == "token":
+                    answered = True
+                    yield {"type": "token", "text": event[1]}
+                else:
+                    content, tool_calls = event[1], event[2]
+            if not tool_calls:
+                if not answered:
+                    yield {"type": "token", "text": "Sorry, I couldn't come up with an answer. Please try asking differently."}
+                yield {"type": "done"}
+                return
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [
+                        {"function": {"name": c["name"], "arguments": _as_dict(c["arguments"])}}
+                        for c in tool_calls
+                    ],
+                }
+            )
+            for call in tool_calls:
+                yield {"type": "status", "text": TOOL_STATUS.get(call["name"], "Working…")}
+                result = execute_tool(call["name"], call["arguments"], db_path, now)
+                if call["name"] in CHANGING_TOOLS and not result.startswith("Error"):
+                    yield {"type": "tasks_changed"}
+                messages.append({"role": "tool", "content": result, "tool_name": call["name"]})
+
+        # Too many tool rounds: ask for a final answer without tools.
+        messages.append(
+            {"role": "user", "content": "Now answer my question using the tool results above."}
+        )
+        for event in _stream_round(client, model, messages, use_tools=False):
+            if event[0] == "token":
+                yield {"type": "token", "text": event[1]}
+        yield {"type": "done"}
+    except ToolsNotSupported:
+        # Fallback for models without tool calling (e.g. phi3): the older
+        # pre-loaded-context answer still works.
+        yield {"type": "status", "text": f"{model} can't use tools; answering from your saved tasks…"}
+        try:
+            yield {"type": "token", "text": planner.answer_question(question, db_path, now=now)}
+            yield {"type": "done"}
+        except OllamaError as error:
+            yield {"type": "error", "text": str(error)}
+    except OllamaError as error:
+        yield {"type": "error", "text": str(error)}
+    except Exception as error:  # never crash the demo
+        print("Agent failed:", repr(error))
+        yield {"type": "error", "text": "Something went wrong while answering. Please try again."}
+
+
+def _as_dict(arguments):
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str):
+        try:
+            value = json.loads(arguments)
+            return value if isinstance(value, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}

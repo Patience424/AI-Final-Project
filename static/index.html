@@ -101,6 +101,7 @@
     .bubble.assistant-msg { align-self: flex-start; background: #f2f2ed; border-top-left-radius: 4px; }
     .bubble.user-msg { align-self: flex-end; background: var(--green); color: white; border-top-right-radius: 4px; }
     .bubble.error { color: #963e2b; background: #fbefeb; }
+    .bubble.pending { color: var(--muted); font-style: italic; }
     .suggestions { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 16px 14px; }
     .suggestion {
       border: 1px solid var(--line); border-radius: 99px; padding: 6px 10px;
@@ -223,12 +224,13 @@
           <p>Ask what’s on your plate. We’ll find a good place to start.</p>
         </div>
         <div id="chat-body" class="chat-body" aria-live="polite">
-          <div class="bubble assistant-msg">Hi! I can help you see what’s due and choose a first step. What would you like to know?</div>
+          <div class="bubble assistant-msg">Hi! I can tell you what’s due, help you choose a first step, and add, update or complete tasks for you. What would you like to do?</div>
         </div>
         <div class="suggestions">
           <button type="button" class="suggestion">What should I focus on today?</button>
           <button type="button" class="suggestion">What’s coming up soon?</button>
           <button type="button" class="suggestion">Help me pick a task</button>
+          <button type="button" class="suggestion">Add “call the bank” for tomorrow at 10am</button>
         </div>
         <form class="chat-form" id="chat-form">
           <input id="question" type="text" maxlength="1000" placeholder="Ask about your day…" aria-label="Ask the assistant" required>
@@ -553,21 +555,69 @@
       } catch (error) { showToast(error.message); }
     });
 
+    const chatHistory = [];
+    let asking = false;
+
     async function askAssistant(question) {
+      if (asking) return;
+      asking = true;
       addMessage(question, "user-msg");
-      const pending = addMessage("Let me check your tasks…", "assistant-msg");
+      const pending = addMessage("Thinking…", "assistant-msg");
+      pending.classList.add("pending");
       const send = document.getElementById("send-button");
       send.disabled = true;
+      let answer = "";
+      let failed = false;
       try {
-        const data = await api("/api/chat", {
-          method: "POST", body: JSON.stringify({ question })
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, history: chatHistory.slice(-8) })
         });
-        pending.textContent = data.answer;
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || "Something went wrong.");
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const handle = event => {
+          if (event.type === "status" && !answer) {
+            pending.textContent = event.text;
+          } else if (event.type === "token") {
+            answer += event.text;
+            pending.classList.remove("pending");
+            pending.textContent = answer;
+            pending.scrollIntoView({ block: "nearest" });
+          } else if (event.type === "tasks_changed") {
+            refreshTasks().catch(() => {});
+          } else if (event.type === "error") {
+            failed = true;
+            pending.classList.remove("pending");
+            pending.textContent = event.text;
+            pending.classList.add("error");
+          }
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop();
+          for (const line of lines) if (line.trim()) handle(JSON.parse(line));
+        }
+        if (buffer.trim()) handle(JSON.parse(buffer));
+        if (!answer && !failed) throw new Error("The assistant stopped before answering. Please try again.");
+        if (answer) chatHistory.push({ role: "user", content: question }, { role: "assistant", content: answer });
       } catch (error) {
-        pending.textContent = error.message;
+        pending.classList.remove("pending");
+        pending.textContent = error.message === "Failed to fetch"
+          ? "Can't reach Daybook. Is the app still running?"
+          : error.message;
         pending.classList.add("error");
       } finally {
         send.disabled = false;
+        asking = false;
       }
     }
 

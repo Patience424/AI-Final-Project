@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, time, timedelta, timezone
@@ -8,7 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-DEFAULT_MODEL = "phi3:latest"
+# The one place to choose the model (or set the OLLAMA_MODEL environment variable).
+DEFAULT_MODEL = "qwen2.5:7b"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL)
 DEFAULT_DB_PATH = Path(__file__).with_name("data") / "tasks.sqlite3"
@@ -103,13 +105,111 @@ def _task_dict(row):
     }
 
 
-def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None):
+def update_task(task_id, title=None, due_at=None, clear_deadline=False, db_path=DEFAULT_DB_PATH):
+    """Change a task's title and/or deadline. Returns the task, or None if it doesn't exist."""
+    task = get_task(task_id, db_path)
+    if task is None:
+        return None
+    if title is not None:
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("A task title can't be empty.")
+        if len(title.strip()) > 200:
+            raise ValueError("Task titles must be 200 characters or fewer.")
+        task["title"] = title.strip()
+    if clear_deadline:
+        task["due_at"] = None
+    elif due_at:
+        try:
+            task["due_at"] = datetime.fromisoformat(due_at).isoformat(timespec="minutes")
+        except (TypeError, ValueError) as error:
+            raise ValueError("Enter a valid deadline.") from error
+    with closing(_connect(db_path)) as connection:
+        connection.execute(
+            "UPDATE tasks SET title = ?, due_at = ? WHERE id = ?",
+            (task["title"], task["due_at"], task_id),
+        )
+        connection.commit()
+    return get_task(task_id, db_path)
+
+
+_WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+_TIME_PATTERN = re.compile(
+    r"(?:\bat\s+)?\b(\d{1,2})(?:[:.h](\d{2}))?\s*(am|pm)?\b", re.IGNORECASE
+)
+
+
+def parse_deadline(text, now=None):
+    """Turn a deadline written by the model or user into 'YYYY-MM-DDTHH:MM'.
+
+    Accepts ISO dates ('2026-12-18', '2026-12-18 14:00', '2026-12-18T14:00') and
+    simple phrases: 'today', 'tonight', 'tomorrow', a weekday ('friday',
+    'next monday') or 'in 3 days', each optionally with a time ('6pm',
+    '18:00', 'at 9:30 am'). A date without a time means the end of that day.
+    Raises ValueError with a friendly message when it can't be read.
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("The deadline is empty.")
+    now = now or datetime.now()
+    raw = text.strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace(" ", "T", 1) if len(raw) > 10 else raw)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        if len(raw) <= 10:  # date only
+            parsed = datetime.combine(parsed.date(), time(23, 59))
+        return parsed.isoformat(timespec="minutes")
+    except ValueError:
+        pass
+
+    lowered = raw.lower()
+    day = None
+    if "tomorrow" in lowered:
+        day = now.date() + timedelta(days=1)
+    elif "today" in lowered or "tonight" in lowered:
+        day = now.date()
+    else:
+        match = re.search(r"\bin\s+(\d{1,3})\s+days?\b", lowered)
+        if match:
+            day = now.date() + timedelta(days=int(match.group(1)))
+        else:
+            for index, name in enumerate(_WEEKDAYS):
+                if re.search(rf"\b{name}\b", lowered):
+                    ahead = (index - now.weekday()) % 7
+                    if ahead == 0 or "next" in lowered:
+                        ahead = ahead or 7
+                    day = now.date() + timedelta(days=ahead)
+                    break
+    if day is None:
+        raise ValueError(
+            f"Couldn't understand the deadline '{raw}'. Use a date like "
+            "'2026-12-18 14:00', or 'today', 'tomorrow', a weekday, or 'in 3 days', "
+            "optionally with a time such as '6pm'."
+        )
+
+    clock = time(23, 59)
+    remainder = re.sub(r"\bin\s+\d{1,3}\s+days?\b", " ", lowered)
+    match = _TIME_PATTERN.search(remainder)
+    if match:
+        hour, minute, meridiem = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+        if meridiem:
+            if not 1 <= hour <= 12:
+                raise ValueError(f"'{match.group(0).strip()}' is not a valid time.")
+            hour = hour % 12 + (12 if meridiem.lower() == "pm" else 0)
+        if hour > 23 or minute > 59:
+            raise ValueError(f"'{match.group(0).strip()}' is not a valid time.")
+        clock = time(hour, minute)
+    elif "tonight" in lowered:
+        clock = time(21, 0)
+    return datetime.combine(day, clock).isoformat(timespec="minutes")
+
+
+def get_saved_tasks(scope="all", db_path=DEFAULT_DB_PATH, now=None, days=7):
     """Task lookup tool used to provide live, saved tasks to the assistant."""
     initialize_database(db_path)
     current = now or datetime.now()
     today = datetime.combine(current.date(), time.min)
     tomorrow = today + timedelta(days=1)
-    next_week = today + timedelta(days=7)
+    next_week = today + timedelta(days=days)
 
     conditions = ["completed = 0"]
     parameters = []
@@ -235,7 +335,8 @@ def get_calendar_events(scope="upcoming", db_path=DEFAULT_DB_PATH, now=None):
 
 def _scope_for_question(question):
     question = question.lower()
-    if "overdue" in question or "late" in question:
+    # Whole words only: "later" or "latest" must not mean "overdue".
+    if re.search(r"\b(overdue|late)\b", question):
         return "overdue"
     if "today" in question or "tomorrow" in question or "due today" in question:
         return "today"
