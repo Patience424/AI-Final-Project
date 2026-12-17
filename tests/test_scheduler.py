@@ -107,6 +107,14 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.blocks(plan, "Auto"), [("2026-12-16T10:00", "2026-12-16T10:30")])
         self.assertTrue(plan["days"][0]["blocks"][0]["pinned"])
 
+    def test_quick_overdue_task_goes_first(self):
+        planner.create_task("Big report", "2026-12-17T12:00", self.db, estimated_minutes=480)
+        planner.create_task("Pay bill", "2026-12-15T12:00", self.db, estimated_minutes=15)
+        planner.create_task("Late essay", "2026-12-15T12:00", self.db, estimated_minutes=120)
+        order = [b["title"] for b in self.plan()["days"][0]["blocks"]]
+        self.assertEqual(order[:2], ["Pay bill", "Big report"])
+        self.assertIn("Late essay", order[2:])
+
     def test_focus_blocks_and_breaks_from_the_profile(self):
         planner.create_task("Report", None, self.db, estimated_minutes=240)
         planner.create_task("Email", None, self.db, estimated_minutes=15)
@@ -191,3 +199,37 @@ class SchedulerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimelineToolTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db = Path(self.temp_dir.name) / "tasks.sqlite3"
+
+    def test_today_timeline_lists_blocks_events_and_warnings(self):
+        import agent
+
+        memory.update_profile({"focus_minutes": 480, "break_minutes": 0}, self.db)
+        planner.save_calendar_events("demo", [{
+            "id": "e1", "title": "Lecture", "start_at": _utc("2026-12-16T10:00"),
+            "end_at": _utc("2026-12-16T12:00"), "location": "", "web_url": ""}], self.db)
+        planner.create_task("Essay", "2026-12-16T18:00", self.db, estimated_minutes=180)
+        planner.create_task("Report", "2026-12-16T13:00", self.db, estimated_minutes=240)
+        result = agent.execute_tool("create_timeline", {"scope": "today"}, self.db, NOW)
+        self.assertIn("Today:", result)
+        self.assertIn("10:00–12:00 Lecture (calendar event)", result)
+        self.assertIn("09:00–10:00 #2 Report (part 1 of 2)", result)
+        self.assertIn("Warnings", result)
+        self.assertIn("#2 Report doesn't fit before its deadline", result)
+        self.assertNotIn("Thu", result)  # today only
+
+    def test_week_timeline_shows_days_off_and_bad_scope_falls_back(self):
+        import agent
+
+        memory.update_profile({"work_days": [0, 1, 2, 3, 4]}, self.db)
+        week = agent.execute_tool("create_timeline", {"scope": "week"}, self.db, NOW)
+        self.assertIn("Sat 19 Dec: day off", week)
+        self.assertIn("Every task fits", week)
+        today = agent.execute_tool("create_timeline", {"scope": "month"}, self.db, NOW)
+        self.assertIn("Today: nothing planned", today)

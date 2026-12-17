@@ -14,6 +14,12 @@ from urllib.request import Request, urlopen
 DEFAULT_MODEL = "qwen2.5:3b"  # chosen with compare_models.py, see model_comparison.md
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL = os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL)
+# Context window for every Ollama call. The default (4096) is too small: the
+# tool schemas and rules alone are ~2,000 tokens, and when a conversation grew
+# past the limit Ollama silently cut off the start of the prompt (the tools),
+# so the model stopped calling them. Use the same value everywhere: a different
+# size makes Ollama reload the model.
+NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))
 DEFAULT_DB_PATH = Path(__file__).with_name("data") / "tasks.sqlite3"
 
 
@@ -747,7 +753,7 @@ def answer_question(question, db_path=DEFAULT_DB_PATH, now=None, model=None):
         {
             "model": model or MODEL,
             "stream": False,
-            "options": {"temperature": 0.2},
+            "options": {"temperature": 0.2, "num_ctx": NUM_CTX},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": question.strip()},

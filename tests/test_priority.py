@@ -214,7 +214,7 @@ class AgentAndPlanTests(unittest.TestCase):
         self.assertIn("Pay phone bill", lines[1])
         self.assertIn("priority high", lines[1])
         self.assertIn("overdue +60", lines[1])
-        self.assertIn("recommended task to start with", lines[0])
+        self.assertIn("recommend the FIRST task listed", lines[0])
 
     def test_estimate_tool_uses_the_confirmation_guard(self):
         task = planner.create_task("Write essay", None, self.db)

@@ -381,8 +381,36 @@ class PlannerHandler(BaseHTTPRequestHandler):
         print("%s - %s" % (self.address_string(), format_string % args))
 
 
-def main():
-    PlannerHandler.db_path = DEFAULT_DB_PATH
+DEMO_DB_PATH = DEFAULT_DB_PATH.parent / "demo" / "tasks.sqlite3"
+
+
+def reset_demo_database(db_path=DEMO_DB_PATH):
+    """A fresh copy of the sample data, so every demo starts the same way.
+    It lives in its own folder: no calendar credentials there, so your own
+    calendars (and your own tasks) never show up in a demo."""
+    import seed_data
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    seed_data.seed(db_path)
+    return db_path
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run Daybook at http://127.0.0.1:8000")
+    parser.add_argument(
+        "--demo", action="store_true",
+        help="use a separate demo database, reset with sample data on every start",
+    )
+    args = parser.parse_args(argv)
+    if args.demo:
+        PlannerHandler.db_path = reset_demo_database()
+        print("DEMO MODE: fresh sample data in data/demo (your own tasks and calendars are not used).")
+    else:
+        PlannerHandler.db_path = DEFAULT_DB_PATH
     server = ThreadingHTTPServer(("127.0.0.1", 8000), PlannerHandler)
     reminders = notifications.ReminderThread(PlannerHandler.db_path)
     reminders.start()  # deadline reminders: checks every minute in the background

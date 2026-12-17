@@ -156,7 +156,8 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(titles, ["Submit report"])
         first_result = client.calls[1]["messages"][3]["content"]
         self.assertIn("didn't ask about task #1", first_result)
-        self.assertEqual(_answer(events), "Deleted the dentist task.")
+        # A successful change is confirmed with the tool's exact result.
+        self.assertEqual(_answer(events), "Deleted task #2 'Book a dentist appointment'.")
 
     def test_follow_up_can_refer_to_a_task_from_history(self):
         history = [

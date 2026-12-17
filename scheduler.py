@@ -5,8 +5,9 @@ The logic is plain Python, so every placement can be explained:
 1. Free time per day = the user's working hours on their work days (from the
    profile in memory.py) minus calendar events (and, for today, minus the time
    that has already passed).
-2. Tasks are placed in priority order: tasks due in the next 2 days first (they
-   can still be finished on time), then overdue tasks, then later deadlines,
+2. Tasks are placed in priority order: quick overdue tasks (30 min or less)
+   first, then tasks due in the next 2 days (they can still be finished on
+   time), then other overdue tasks, then later deadlines,
    then tasks without a deadline. All-day events (birthdays, holidays) don't
    block time.
 3. Each task takes the earliest free time before its deadline, in focus
@@ -29,6 +30,7 @@ from planner import DEFAULT_DB_PATH
 
 DEFAULT_ESTIMATE = 60      # minutes, used when a task has no estimate yet
 MIN_PART = 30              # don't split tasks into pieces shorter than this
+QUICK_OVERDUE = 30       # overdue tasks this short (minutes) are planned first
 SAVE_FIRST_DAYS = 2      # tasks due within this many days go before overdue ones
 PLAN_DAYS = 7
 
@@ -69,6 +71,10 @@ def _priority_key(task, now):
     if due is None:
         return (3, score, datetime.max, task["id"])
     if due < now:
+        if (task["estimated_minutes"] or DEFAULT_ESTIMATE) <= QUICK_OVERDUE:
+            # Quick overdue jobs (pay a bill, send an email) are done first: they
+            # barely delay anything else and are already late.
+            return (-1, score, due, task["id"])
         return (1, score, due, task["id"])
     if due.date() <= now.date() + timedelta(days=SAVE_FIRST_DAYS):
         return (0, due, score, task["id"])

@@ -224,7 +224,8 @@ def ask_model(title, description=None, model=None, client=None):
                 model=model or MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 format=ESTIMATE_SCHEMA,
-                options={"temperature": 0},
+                options={"temperature": 0, "num_ctx": planner.NUM_CTX},
+                keep_alive="30m",
             )
             message = response["message"] if isinstance(response, dict) else response.message
             content = message["content"] if isinstance(message, dict) else message.content

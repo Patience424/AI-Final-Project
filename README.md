@@ -1,8 +1,74 @@
 # Daybook — Daily Planner
 
-A small, local-first daily planner. Save tasks and optional deadlines, mark tasks
-complete, and ask a local Ollama model for a concise overview or a suggestion
-for what to start next.
+A local daily-planner AI assistant. A local Ollama model (default
+`qwen2.5:3b`) answers questions about your tasks and changes them through
+tool calls; everything runs and stays on your own computer.
+
+## Features
+
+- **Tasks** with deadlines, details, time estimates, importance and priority,
+  stored in SQLite (`data/tasks.sqlite3`).
+- **Chat assistant** (Ollama tool calling) that answers "What's due today?",
+  recommends one task to start with and explains why, plans your day, and
+  adds, updates, completes, deletes and estimates tasks. It never invents
+  tasks: all task data comes from tools.
+- **AI effort estimates + explainable priority**: the model estimates minutes
+  and importance as JSON; Python computes a 0–100 priority score with listed
+  reasons. You can override everything.
+- **Week timeline**: tasks are time-blocked around calendar events within your
+  working hours, split into focus blocks, ordered by priority, with warnings
+  when something can't be finished in time. Drag, resize and click to edit.
+- **Deadline reminders** 24 h and 2 h before and when overdue, as Windows
+  notifications (console fallback), never duplicated.
+- **Memory**: working hours, work days, focus/break length and remembered
+  notes, used by the planner and the assistant; chat history is kept and
+  older turns are condensed.
+- **Calendars**: any calendar feed link (Google, iCloud, Outlook.com), Canvas
+  and Microsoft 365, read-only, plus your own events.
+- **Robust for live use**: Ollama being down, malformed or text-only tool
+  calls, unknown tools, bad arguments and empty lists all give a friendly
+  message instead of a crash. See `demo_script.md` for the live demo.
+
+### Agent tools
+
+`list_tasks`, `recommend_task`, `create_timeline`, `list_calendar_events`,
+`add_task`, `complete_task`, `update_task`, `delete_task`, `estimate_task`,
+`update_memory`. Each has a JSON schema with descriptions; every argument is
+validated in Python and errors go back to the model as text, so it can
+correct itself.
+
+Guards against a small model's mistakes (each one found while rehearsing the
+demo, see `demo_script.md`):
+
+- A task can only be changed if the user mentioned it, and its ID must match
+  its title.
+- An answer that *claims* a change no tool made is never shown: the model is
+  asked once more, otherwise the user is told nothing changed. A successful
+  change is confirmed with the tool's exact result.
+- A task or plan question answered without a tool (copied from earlier
+  messages) is hidden and the model is told which tool to call.
+- Deadlines ("Friday 17:00"), working hours ("from 9 to 17"), durations and
+  the timeline scope are taken from the user's own words and parsed by Python;
+  memory only changes when the message states a preference.
+
+**Speed and context on a CPU.** The system prompt and tool schemas (~2,000
+tokens) are kept identical on every call so Ollama can cache them (re-reading
+them costs ~45 s on a laptop CPU); the date/time, memory and a summary of
+older messages are added to the latest message instead. The context window is
+8,192 tokens (Ollama's default of 4,096 made long chats lose the tool
+definitions), answers are capped at 350 tokens, and the agent runs at
+temperature 0 so its behaviour is repeatable.
+
+### Example prompts
+
+- What do I need to do today? · What's coming up this week? · What's overdue?
+- What should I start with?
+- Plan my day · Make a timeline for this week · Can I finish everything in time?
+- Add "write a 10-page literature review" due Friday at 17:00
+- Move the cover letter to next Monday · Mark the phone bill as done
+- How long will the statistics revision take? Estimate it again.
+- I work from 9 to 17 on weekdays and can focus for 60 minutes at a time
+- Remember that statistics is my hardest course
 
 ## Requirements
 
@@ -29,9 +95,14 @@ python app.py
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Tasks are stored in
 `data/tasks.sqlite3` and remain on this device.
 
-To fill the planner with realistic sample tasks and calendar events for testing
-or a demo (dates are relative to today), run `python seed_data.py`. Remove them
-again with `python seed_data.py --clear`; your own tasks are not touched.
+For a demo, run `python app.py --demo`: it uses a separate database in
+`data/demo`, reset with realistic sample tasks and calendar events (dates
+relative to today) on every start. Your own tasks and connected calendars are
+not used or changed.
+
+To add the same sample data to your own planner instead, run
+`python seed_data.py` (remove it again with `python seed_data.py --clear`;
+your own tasks are not touched).
 
 To select another model, set `OLLAMA_MODEL` before starting the app:
 
@@ -203,13 +274,15 @@ calendar settings to remove a provider's saved credentials and synced events.
 
 ## Tests
 
-Run the tests with:
+Run the tests with pytest (or `python -m unittest discover -s tests`, which
+runs the same tests without installing anything):
 
 ```powershell
-python -m unittest discover -s tests -v
+python -m pytest
 ```
 
-The assistant loads matching open tasks from the local database before each
-question, then sends the question and task results to Ollama. If there are no
-matching tasks, it gives a direct empty-state answer rather than asking the
-model to guess. It never requires an online AI service.
+They cover storage and date parsing (`test_planner.py`, `test_agent.py`),
+priority scoring and estimates (`test_priority.py`), timeline generation
+(`test_scheduler.py`), reminders, memory and calendars. The agent tests use a
+fake Ollama client that replays scripted replies (including malformed tool
+calls and errors), so they run in seconds without Ollama.

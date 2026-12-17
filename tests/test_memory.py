@@ -142,13 +142,18 @@ class AgentMemoryTests(MemoryTestCase):
         result = self.tool({"day_start": "25:00"}, "I start work at 25:00")
         self.assertTrue(result.startswith("Error"))
 
-    def test_memory_is_in_the_system_prompt(self):
+    def test_memory_and_time_go_in_the_context_not_the_system_prompt(self):
         memory.add_fact("I focus best in the morning", "user", self.db)
         client = FakeClient([_chunk("Hi")])
         list(agent.run_agent("hello", [], self.db, now=NOW, model="test", client=client))
-        system = client.calls[0]["messages"][0]["content"]
-        self.assertIn("I focus best in the morning", system)
-        self.assertIn("focus blocks of 90 min", system)
+        sent = client.calls[0]["messages"]
+        # The system prompt is always identical, so Ollama can cache it.
+        self.assertEqual(sent[0]["content"], agent.SYSTEM_PROMPT)
+        last = sent[-1]["content"]
+        self.assertIn("I focus best in the morning", last)
+        self.assertIn("focus blocks of 90 min", last)
+        self.assertIn("Wednesday 16 December 2026, 10:00", last)
+        self.assertTrue(last.endswith("[User's message]\nhello"))
 
 
 class HistoryTests(unittest.TestCase):
@@ -162,19 +167,19 @@ class HistoryTests(unittest.TestCase):
             history.append({"role": "user", "content": f"question {number}"})
             history.append({"role": "assistant", "content": f"Answer {number}. More detail here."})
         summary = agent.summarize_history(history)
-        # 20 messages: the last 8 are sent in full, the 12 before are condensed.
+        # 20 messages: the last 6 are sent in full, the 14 before are condensed.
         self.assertIn("- User asked: question 0", summary)
-        self.assertIn("- You answered: Answer 5.", summary)
-        self.assertNotIn("question 6", summary)
+        self.assertIn("- You answered: Answer 6.", summary)
+        self.assertNotIn("question 7", summary)
         self.assertNotIn("More detail", summary)
 
     def test_very_long_history_is_capped(self):
         history = [{"role": "user", "content": "x" * 500 + str(i)} for i in range(60)]
         summary = agent.summarize_history(history)
-        self.assertIn("(36 even older messages left out)", summary)
+        self.assertIn("(38 even older messages left out)", summary)
         self.assertLess(len(summary), 3000)
 
-    def test_summary_goes_into_the_single_system_message(self):
+    def test_summary_goes_into_the_context(self):
         history = [{"role": "user", "content": f"q{i}"} for i in range(12)]
         with tempfile.TemporaryDirectory() as folder:
             client = FakeClient([_chunk("Hi")])
@@ -182,8 +187,185 @@ class HistoryTests(unittest.TestCase):
                                  model="test", client=client))
         sent = client.calls[0]["messages"]
         self.assertEqual([m["role"] for m in sent].count("system"), 1)
-        self.assertIn("User asked: q0", sent[0]["content"])
+        self.assertIn("User asked: q0", sent[-1]["content"])
         self.assertEqual(len(sent), 1 + agent.MAX_HISTORY_MESSAGES + 1)
+
+
+class GuardTests(MemoryTestCase):
+    def run_agent(self, question, *replies):
+        client = FakeClient(*replies)
+        events = list(agent.run_agent(question, [], self.db, now=NOW, model="test", client=client))
+        answer = ""
+        for event in events:
+            if event["type"] == "reset":
+                answer = ""
+            elif event["type"] == "token":
+                answer += event["text"]
+        return answer, client, events
+
+    def test_task_question_answered_without_tools_is_retried_with_tools(self):
+        import planner
+
+        planner.create_task("Pay phone bill", "2026-12-17T12:00", self.db, estimated_minutes=15)
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="create_timeline", arguments={"scope": "today"}))]))
+        answer, client, _ = self.run_agent(
+            "Plan my day",
+            [_chunk("At 17:00, buy groceries.")],  # made up from old messages
+            [call],
+            [_chunk("09:00–09:15 #1 Pay phone bill.")],
+        )
+        self.assertEqual(answer, "09:00–09:15 #1 Pay phone bill.")
+        sent = [m["content"] for m in client.calls[-1]["messages"]]
+        self.assertIn(agent.NO_TOOL_NUDGE.format(tool="create_timeline"), sent)
+
+    def test_false_change_claim_is_never_shown(self):
+        import planner
+
+        planner.create_task("Pay phone bill", None, self.db)
+        answer, client, events = self.run_agent(
+            "Mark the phone bill as done",
+            [_chunk("The task #1 Pay phone bill has been marked as done.")],
+            [_chunk("I have marked it as done.")],
+        )
+        self.assertEqual(answer, agent.NOT_CHANGED)
+        self.assertFalse(planner.get_task(1, self.db)["completed"])
+        self.assertNotIn({"type": "tasks_changed"}, events)
+
+    def test_real_change_is_not_flagged(self):
+        import planner
+
+        planner.create_task("Pay phone bill", None, self.db)
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="complete_task", arguments={"task_id": 1, "task_title": "Pay phone bill"}))]))
+        answer, _, _ = self.run_agent(
+            "Mark the phone bill as done", [call], [_chunk("Marked #1 Pay phone bill as done.")])
+        self.assertEqual(answer, "Marked task #1 'Pay phone bill' as done.")
+        self.assertTrue(planner.get_task(1, self.db)["completed"])
+
+    def test_deadline_comes_from_the_users_words(self):
+        import planner
+
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "Literature review", "deadline": "2026-12-22 17:00"}))]))
+        self.run_agent("Add a literature review due Friday at 17:00", [call], [_chunk("Added.")])
+        self.assertEqual(planner.list_tasks(self.db)[0]["due_at"], "2026-12-18T17:00")
+
+    def test_recommend_task_returns_one_task_with_reasons(self):
+        import planner
+
+        self.assertIn("no open tasks", agent.execute_tool("recommend_task", {}, self.db, NOW))
+        planner.create_task("Tidy desk", None, self.db, estimated_minutes=30)
+        planner.create_task("Pay phone bill", "2026-12-15T12:00", self.db, estimated_minutes=15)
+        result = agent.execute_tool("recommend_task", {}, self.db, NOW)
+        self.assertTrue(result.startswith("Start with #2 Pay phone bill: OVERDUE"))
+        self.assertIn("because: overdue", result)
+        self.assertIn("After that: #1 Tidy desk", result)
+
+    def test_added_task_confirmation_is_exact(self):
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "Call mum", "deadline": "tomorrow 18:00"}))]))
+        answer, client, _ = self.run_agent("Add call mum for tomorrow at 6pm", [call])
+        self.assertEqual(answer, "Added #1 Call mum: due tomorrow at 18:00.")
+        self.assertEqual(len(client.calls), 1)  # no extra model round
+
+    def test_estimate_invented_by_the_model_is_dropped(self):
+        import planner
+
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "Literature review", "estimated_minutes": 900}))]))
+        self.run_agent("Add a literature review", [call])
+        task = planner.list_tasks(self.db)[0]
+        self.assertIsNone(task["estimated_minutes"])  # left for the AI estimator
+
+    def test_estimate_given_by_the_user_is_kept(self):
+        import planner
+
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "Call mum", "estimated_minutes": 20}))]))
+        self.run_agent("Add call mum, it takes 20 minutes", [call])
+        task = planner.list_tasks(self.db)[0]
+        self.assertEqual((task["estimated_minutes"], task["estimate_source"]), (20, "user"))
+
+    def test_unsaved_preference_is_nudged_into_update_memory(self):
+        timeline = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="create_timeline", arguments={"scope": "week"}))]))
+        save = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="update_memory", arguments={"day_start": "09:00", "day_end": "17:00"}))]))
+        answer, client, _ = self.run_agent(
+            "I work from 9 to 17 on weekdays",
+            [timeline], [_chunk("Here is your week.")], [save])
+        self.assertEqual(memory.get_profile(self.db)["day_end"], "17:00")
+        self.assertEqual(memory.get_profile(self.db)["work_days"], [0, 1, 2, 3, 4])
+        self.assertTrue(answer.startswith("Saved preferences"))
+
+    def test_preference_statements(self):
+        yes = ["I work from 9 to 17 on weekdays", "I usually start at 8", "I can focus for an hour",
+               "Remember that statistics is my hardest course", "Forget the statistics thing",
+               "My working hours are 9 to 5", "Thanks. I study best in the morning",
+               "I need 10-minute breaks"]
+        no = ["What should I start with?", "Should I start with the report?", "When do I work on it?",
+              "What do I need to do today?", "Do you remember my hours?", "Plan my day",
+              "Mark the phone bill as done"]
+        for text in yes:
+            self.assertTrue(agent.is_preference_statement(text), text)
+        for text in no:
+            self.assertFalse(agent.is_preference_statement(text), text)
+
+    def test_memory_fields_the_user_did_not_mention_are_dropped(self):
+        save = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="update_memory", arguments={
+                "day_start": "09:00", "day_end": "17:00", "focus_minutes": 60, "break_minutes": 10,
+                "remember": "I work from 9 to 17"}))]))
+        answer, _, _ = self.run_agent("I work from 9 to 17 and can focus for 60 minutes at a time", [save])
+        profile = memory.get_profile(self.db)
+        self.assertEqual((profile["day_end"], profile["focus_minutes"]), ("17:00", 60))
+        self.assertEqual(profile["break_minutes"], 15)  # not mentioned: unchanged
+        self.assertEqual(memory.list_facts(self.db), [])  # didn't ask to remember
+        self.assertNotIn("Remembered", answer)
+
+    def test_preferences_from_text(self):
+        self.assertEqual(
+            agent.preferences_from_text("I work from 9 to 17 on weekdays and can focus for 60 minutes at a time"),
+            {"day_start": "09:00", "day_end": "17:00", "work_days": "weekdays", "focus_minutes": 60})
+        self.assertEqual(agent.preferences_from_text("I study 8:30am - 4pm with 10-minute breaks"),
+                         {"day_start": "08:30", "day_end": "16:00", "break_minutes": 10})
+        self.assertEqual(agent.preferences_from_text("I can focus for an hour"), {"focus_minutes": 60})
+        self.assertEqual(agent.preferences_from_text("Remember that stats is hard"), {})
+
+    def test_users_words_complete_the_models_partial_save(self):
+        save = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="update_memory", arguments={
+                "day_start": "09:00", "focus_minutes": 60}))]))  # dropped day_end and the days
+        self.run_agent("I work from 9 to 17 on weekdays and can focus for 60 minutes at a time", [save])
+        profile = memory.get_profile(self.db)
+        self.assertEqual((profile["day_start"], profile["day_end"], profile["work_days"], profile["focus_minutes"]),
+                         ("09:00", "17:00", [0, 1, 2, 3, 4], 60))
+
+    def test_question_cannot_change_memory(self):
+        save = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="update_memory", arguments={"work_days": ["Monday", "Friday"]}))]))
+        self.run_agent("What should I start with?", [save], [_chunk("Start with the bill.")])
+        self.assertEqual(memory.get_profile(self.db), memory.DEFAULT_PROFILE)
+
+    def test_deadline_phrases(self):
+        cases = {
+            "due Friday at 17:00": "2026-12-18T17:00",
+            "by tomorrow 6pm": "2026-12-17T18:00",
+            "in 3 days": "2026-12-19T23:59",
+            "next Monday": "2026-12-21T23:59",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(agent.deadline_from_request(text, NOW), expected, text)
+        for text in ("move it from Friday to Monday", "no date here", "Friday 5"):
+            self.assertIsNone(agent.deadline_from_request(text, NOW), text)
 
 
 if __name__ == "__main__":

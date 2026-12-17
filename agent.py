@@ -14,10 +14,15 @@ from datetime import datetime, timedelta
 import memory
 import planner
 import priority
+import scheduler
 from planner import DEFAULT_DB_PATH, MODEL, OLLAMA_URL, OllamaError
 
 MAX_TOOL_ROUNDS = 6
-MAX_HISTORY_MESSAGES = 8      # recent messages sent word for word
+MAX_HISTORY_MESSAGES = 6      # recent messages sent (nearly) word for word
+MAX_HISTORY_CHARS = 600       # longer old user messages are cut
+MAX_OLD_ANSWER_CHARS = 150    # old answers: only their start (small models copy them)
+# A CPU writes ~3-5 tokens a second: a runaway answer would take minutes.
+MAX_ANSWER_TOKENS = int(__import__("os").environ.get("DAYBOOK_MAX_ANSWER_TOKENS", "350"))
 MAX_SUMMARY_MESSAGES = 16     # older messages, condensed into a short summary
 REQUEST_TIMEOUT = 300
 
@@ -83,6 +88,25 @@ TOOLS = [
         ["scope"],
     ),
     _tool(
+        "recommend_task",
+        "Get the ONE open task the user should start with now, with the reasons. "
+        "Use it for 'what should I start with', 'what first', 'help me pick a task'.",
+    ),
+    _tool(
+        "create_timeline",
+        "Show the time-blocked plan: when to work on each open task, around calendar "
+        "events, ordered by priority. Use it for 'plan my day', 'make a timeline', "
+        "'when should I do X' or 'can I finish everything'. Not for saving preferences.",
+        {
+            "scope": {
+                "type": "string",
+                "enum": ["today", "week"],
+                "description": "today = today's plan; week = the next 7 days.",
+            }
+        },
+        ["scope"],
+    ),
+    _tool(
         "add_task",
         "Save a new task for the user. Only call this when the user asks to add a task.",
         {
@@ -136,10 +160,10 @@ TOOLS = [
     ),
     _tool(
         "update_memory",
-        "Save the user's lasting planning preferences or something they ask you to "
-        "remember, so Daybook uses it in future conversations and when planning the "
-        "week. Only call this when the user states a preference about how they work "
-        "or explicitly asks you to remember or forget something. Never store tasks "
+        "Save how the user likes to work, e.g. 'I work from 9 to 5 on weekdays', 'I can "
+        "focus for an hour', 'I need 10-minute breaks', or something they ask you to "
+        "remember or forget. Daybook then plans around it. Only call this when the "
+        "user states such a preference or asks to remember/forget. Never store tasks "
         "here (use add_task).",
         {
             "day_start": {"type": "string", "description": "Start of the working day, e.g. '08:30'."},
@@ -191,6 +215,8 @@ TOOLS = [
 TOOL_STATUS = {
     "list_tasks": "Checking your tasks…",
     "list_calendar_events": "Checking your calendar…",
+    "create_timeline": "Planning your time…",
+    "recommend_task": "Picking a task…",
     "add_task": "Adding the task…",
     "complete_task": "Marking the task done…",
     "update_task": "Updating the task…",
@@ -279,14 +305,16 @@ def _confirmed_task(arguments, db_path, request_text=None):
     return task
 
 
-def _task_line(task, now, with_priority=True):
+def _task_line(task, now, with_priority=True, with_reasons=True):
     line = f"#{task['id']} {task['title']}: {planner.describe_deadline(task['due_at'], now)}"
     if task.get("estimated_minutes"):
         line += f" (takes about {_duration(task['estimated_minutes'])})"
     if with_priority and not task.get("completed"):
         info = priority.priority_for(task, now)
-        reasons = "; ".join(info["reasons"])
-        line += f" [priority {info['level']}, score {info['score']}: {reasons}]"
+        if with_reasons:
+            line += f" [priority {info['level']}, score {info['score']}: {'; '.join(info['reasons'])}]"
+        else:
+            line += f" [priority {info['level']}, score {info['score']}]"
     return line
 
 
@@ -310,11 +338,108 @@ def tool_list_tasks(arguments, db_path, now, request_text=None):
     if not tasks:
         return f"No open tasks for scope '{scope}'."
     tasks = sorted(tasks, key=lambda task: priority.sort_key(task, now))
-    lines = [_task_line(task, now) for task in tasks]
+    # Only the top task gets its full reasons: that's the one to explain.
+    lines = [_task_line(task, now, with_reasons=(number == 0)) for number, task in enumerate(tasks)]
+    counts = []
+    overdue = sum(1 for t in tasks if t["due_at"] and planner._local_naive(t["due_at"]) < now)
+    due_today = sum(1 for t in tasks if t["due_at"] and planner._local_naive(t["due_at"]).date() == now.date()
+                    and planner._local_naive(t["due_at"]) >= now)
+    no_deadline = sum(1 for t in tasks if not t["due_at"])
+    later = len(tasks) - overdue - due_today - no_deadline
+    for number, label in ((overdue, "overdue"), (due_today, "due later today"),
+                          (later, "due later"), (no_deadline, "without a deadline")):
+        if number:
+            counts.append(f"{number} {label}")
     return (
-        f"Open tasks ({scope}), highest priority first. The first one is the "
-        "recommended task to start with:\n" + "\n".join(lines)
+        f"{len(tasks)} open tasks ({scope}): {', '.join(counts)}. Highest priority first "
+        "(if the user asks what to start with, recommend the FIRST task listed; when asked "
+        "what to do, mention every task with its deadline wording):\n" + "\n".join(lines)
     )
+
+
+def _hhmm(value):
+    return value[11:16]
+
+
+def tool_recommend_task(arguments, db_path, now, request_text=None):
+    tasks = [t for t in planner.list_tasks(db_path) if not t["completed"]]
+    if not tasks:
+        return "There are no open tasks, so there is nothing to start with."
+    tasks.sort(key=lambda task: priority.sort_key(task, now))
+    best = tasks[0]
+    info = priority.priority_for(best, now)
+    reasons = [r.rsplit(" +", 1)[0] for r in info["reasons"]]  # drop the points
+    text = (
+        f"Start with #{best['id']} {best['title']}: {planner.describe_deadline(best['due_at'], now)}"
+        + (f", takes about {_duration(best['estimated_minutes'])}" if best.get("estimated_minutes") else "")
+        + f". Priority {info['level']} (score {info['score']}/100) because: {', '.join(reasons)}."
+    )
+    if len(tasks) > 1:
+        after = tasks[1]
+        text += f" After that: #{after['id']} {after['title']} ({planner.describe_deadline(after['due_at'], now)})."
+    return text + " Recommend this one task and explain why in one or two sentences."
+
+
+def tool_create_timeline(arguments, db_path, now, request_text=None):
+    scope = arguments.get("scope") or "today"
+    if scope not in ("today", "week"):
+        scope = "today"
+    plan = scheduler.build_week_plan(db_path, now)
+    days = plan["days"][:1] if scope == "today" else plan["days"]
+    profile = plan["profile"]
+    lines = [
+        f"Timeline ({scope}), planned by Daybook within the user's working hours "
+        f"{plan['day_start']}–{plan['day_end']}, focus blocks of {profile['focus_minutes']} min "
+        f"with {profile['break_minutes']}-min breaks. Times are fixed; repeat them as given."
+    ]
+    for day in days:
+        date = datetime.fromisoformat(day["date"])
+        label = "Today" if date.date() == now.date() else f"{date:%a %d %b}"
+        if not day["work_day"]:
+            lines.append(f"{label}: day off (nothing planned).")
+            continue
+        items = []
+        for block in day["blocks"]:
+            text = f"{_hhmm(block['start_at'])}–{_hhmm(block['end_at'])} #{block['task_id']} {block['title']}"
+            if block["parts"] > 1:
+                text += f" (part {block['part']} of {block['parts']})"
+            if block["overdue"]:
+                text += " [overdue]"
+            items.append((block["start_at"], text))
+        for event in day["events"]:
+            if not event["all_day"]:
+                items.append((event["start_at"],
+                              f"{_hhmm(event['start_at'])}–{_hhmm(event['end_at'])} {event['title']} (calendar event)"))
+        if not items:
+            lines.append(f"{label}: nothing planned ({_duration(day['free_minutes'])} free).")
+            continue
+        if scope == "week":
+            # One line per day: the full list is in the week view, and reading
+            # out 50 blocks takes minutes on a CPU.
+            titles = []
+            for block in day["blocks"]:
+                if block["title"] not in titles:
+                    titles.append(block["title"])
+            busy = f"{_duration(day['task_minutes'])} of tasks" if titles else "no tasks"
+            text = f"{label}: {busy}"
+            if titles:
+                text += " (" + "; ".join(f"#{b['task_id']} {b['title']}" for b in
+                                       {b['title']: b for b in day["blocks"]}.values()) + ")"
+            events = [e["title"] for e in day["events"] if not e["all_day"]]
+            if events:
+                text += f"; events: {', '.join(events)}"
+            lines.append(text)
+            continue
+        lines.append(f"{label}:")
+        lines += [f"  {text}" for _, text in sorted(items)]
+    if plan["warnings"]:
+        lines.append("Warnings (tell the user):")
+        lines += [f"- #{w['task_id']} {w['title']} {w['message']}" for w in plan["warnings"]]
+    elif scope == "week":
+        lines.append("Every task fits before its deadline.")
+    if scope == "week":
+        lines.append("Summarise this in a few lines; the exact times are in the week view on the page.")
+    return "\n".join(lines)
 
 
 def tool_list_calendar_events(arguments, db_path, now, request_text=None):
@@ -467,6 +592,8 @@ def tool_update_memory(arguments, db_path, now, request_text=None):
 TOOL_FUNCTIONS = {
     "list_tasks": tool_list_tasks,
     "list_calendar_events": tool_list_calendar_events,
+    "create_timeline": tool_create_timeline,
+    "recommend_task": tool_recommend_task,
     "add_task": tool_add_task,
     "complete_task": tool_complete_task,
     "update_task": tool_update_task,
@@ -504,46 +631,68 @@ def execute_tool(name, arguments, db_path=DEFAULT_DB_PATH, now=None, request_tex
 # Prompt and history
 # --------------------------------------------------------------------------
 
-def build_system_prompt(now, db_path=None, earlier=None):
+SYSTEM_PROMPT = (
+    "You are Daybook, a concise, supportive daily-planning assistant that runs "
+    "locally on the user's computer. Each user message starts with a 'Daybook "
+    "context' block (current date and time, the user's preferences and memories, "
+    "and a summary of older messages); use it, but never quote it.\n\n"
+    "Rules:\n"
+    "- Always use the tools to read or change tasks, plans and calendar events, in "
+    "every turn. Never answer from earlier messages or from memory: they may be "
+    "out of date. Never invent tasks, events, deadlines or times.\n"
+    "- Tool results already state deadlines in plain words (e.g. 'OVERDUE by 1 "
+    "day', 'due tomorrow at 10:00'). Repeat that wording; don't recalculate dates.\n"
+    "- A deadline is not a planned time. Only create_timeline says WHEN to work on "
+    "something; never make up a schedule yourself.\n"
+    "- OVERDUE tasks are the most urgent. Calendar events are fixed commitments, "
+    "not tasks.\n"
+    "- Each task has a priority (high/medium/low) and a score calculated by "
+    "Daybook from its deadline, effort and importance. When asked what to start "
+    "with, call recommend_task and recommend that ONE task, explaining why in "
+    "one or two sentences.\n"
+    "- For 'plan my day', a timeline or a schedule, call create_timeline and present "
+    "its times as a short list; mention any warnings.\n"
+    "- Only add, change, complete or delete tasks when the user asks you to. "
+    "Before changing one, call list_tasks in this turn to get its exact ID and "
+    "title; never guess an ID. Only say something was changed after the tool "
+    "result confirms it.\n"
+    "- For deadlines, pass the user's own words (e.g. 'Friday 17:00', 'tomorrow "
+    "6pm'); Daybook works out the date.\n"
+    "- When you mention a task, include its ID, e.g. '#12 Pay phone bill'.\n"
+    "- Don't announce that you are going to use a tool; just use it.\n"
+    "- When the user tells you a lasting preference (working hours, work days, "
+    "how long they can focus, breaks) or asks you to remember or forget "
+    "something, call update_memory. Use what you remember to personalise advice, "
+    "e.g. suggest hard tasks at the time of day they prefer.\n"
+    "- Keep answers short: a few sentences or a short list."
+)
+
+
+def build_system_prompt(now=None, db_path=None, earlier=None):
+    """The system prompt never changes, so Ollama can keep its ~2,000 tokens
+    (rules + tool schemas) cached: re-reading them costs ~45 s on a CPU. Anything
+    that changes (time, memory, older messages) goes in build_context()."""
+    return SYSTEM_PROMPT
+
+
+def build_context(now, db_path=None, earlier=None):
+    """The changing context, put in front of the user's latest message."""
     week = ", ".join(
         f"{(now + timedelta(days=offset)):%a} = {(now + timedelta(days=offset)):%Y-%m-%d}"
         for offset in range(7)
     )
-    prompt = (
-        "You are Daybook, a concise, supportive daily-planning assistant that runs "
-        "locally on the user's computer.\n"
-        f"Right now it is {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}. "
-        f"The next 7 days are: {week}.\n\n"
-        "Rules:\n"
-        "- Always use the tools to read or change tasks and calendar events. Never "
-        "answer from memory and never invent tasks, events or deadlines.\n"
-        "- Tool results already state deadlines in plain words (e.g. 'OVERDUE by 1 "
-        "day', 'due tomorrow at 10:00'). Repeat that wording; don't recalculate dates.\n"
-        "- OVERDUE tasks are the most urgent. Calendar events are fixed commitments, "
-        "not tasks.\n"
-        "- Each task has a priority (high/medium/low) and a score calculated by "
-        "Daybook from its deadline, effort and importance. When asked what to start "
-        "with, call list_tasks with scope 'all', recommend the FIRST task it lists, "
-        "and explain why using its priority reasons in one or two sentences.\n"
-        "- Only add, change, complete or delete tasks when the user asks you to. "
-        "Before changing one, call list_tasks in this turn to get its exact ID and "
-        "title; never guess an ID. Confirm what you changed.\n"
-        "- When you mention a task, include its ID, e.g. '#12 Pay phone bill'.\n"
-        "- Don't announce that you are going to use a tool; just use it.\n"
-        "- When the user tells you a lasting preference (working hours, work days, "
-        "how long they can focus, breaks) or asks you to remember or forget "
-        "something, call update_memory. Use what you remember to personalise advice, "
-        "e.g. suggest hard tasks at the time of day they prefer.\n"
-        "- Keep answers short: a few sentences or a short list."
-    )
+    lines = [
+        "[Daybook context]",
+        f"Right now it is {now:%A} {now.day} {now:%B %Y}, {now:%H:%M}. The next 7 days are: {week}.",
+    ]
     if db_path is not None:
         try:
-            prompt += "\n\n" + memory.memory_prompt(db_path)
+            lines.append(memory.memory_prompt(db_path))
         except Exception as error:  # memory is a bonus: never block the answer
             print("Could not load memory:", repr(error))
     if earlier:
-        prompt += "\n\n" + earlier
-    return prompt
+        lines.append(earlier)
+    return "\n".join(lines)
 
 
 def _clean_history(history):
@@ -559,8 +708,21 @@ def _clean_history(history):
 
 
 def trim_history(history):
-    """Keep the last few user/assistant text turns so the context stays small."""
-    return _clean_history(history)[-MAX_HISTORY_MESSAGES:]
+    """Keep the last few user/assistant text turns so the context stays small.
+    Long old answers are shortened: a small model otherwise repeats them instead
+    of calling the tools again."""
+    trimmed = []
+    for message in _clean_history(history)[-MAX_HISTORY_MESSAGES:]:
+        if message["role"] == "assistant":
+            # Only the opening: enough for "delete it" to know what "it" is,
+            # too little for the model to copy an old list or schedule.
+            first_line = message["content"].strip().splitlines()[0]
+            first_sentence = re.split(r"(?<=[.!?])\s+", first_line)[0]
+            content = _shorten(first_sentence, MAX_OLD_ANSWER_CHARS)
+        else:
+            content = _shorten(message["content"], MAX_HISTORY_CHARS)
+        trimmed.append({"role": message["role"], "content": content})
+    return trimmed
 
 
 def _shorten(text, limit):
@@ -631,10 +793,16 @@ def _stream_round(client, model, messages, use_tools):
             messages=messages,
             tools=TOOLS if use_tools else None,
             stream=True,
-            options={"temperature": 0.2},
+            # Temperature 0: the same question on the same data gets the same
+            # tool calls, which makes the agent predictable (and a demo repeatable).
+            options={"temperature": 0, "num_ctx": planner.NUM_CTX,
+                     "num_predict": MAX_ANSWER_TOKENS},
             keep_alive="30m",
         )
+        cut_off = False
         for chunk in stream:
+            if getattr(chunk, "done_reason", None) == "length":
+                cut_off = True
             message = chunk.message
             for call in message.tool_calls or []:
                 tool_calls.append(
@@ -665,6 +833,8 @@ def _stream_round(client, model, messages, use_tools):
             "starting is slower while the model loads."
         ) from error
     content = "".join(content_parts).strip()
+    if cut_off and not holding and content:
+        yield ("token", " …")  # hit the length limit: show that it was cut short
     if holding and not tool_calls:
         tool_calls = _tool_calls_from_text(content)
         if not tool_calls:
@@ -677,6 +847,209 @@ _CHANGE_REQUEST = re.compile(
     r"rename|move|reschedule|postpone)\b",
     re.IGNORECASE,
 )
+
+# Questions that need task/plan data: answering them without a tool means the
+# model used old messages or made things up.
+_NEEDS_DATA = re.compile(
+    r"\b(tasks?|to ?do|due|deadlines?|overdue|today|tonight|tomorrow|week|plan\w*|schedule|"
+    r"timeline|start|first|focus|priorit\w*|busy|free|calendar|events?|urgent|late)\b",
+    re.IGNORECASE,
+)
+_PLAN_REQUEST = re.compile(r"\b(plan\w*|schedule|timeline|when should)\b", re.IGNORECASE)
+_START_REQUEST = re.compile(r"\b(start|first|begin|pick|focus on|most important|next)\b", re.IGNORECASE)
+
+
+_PREFERENCE_STATEMENT = re.compile(
+    # "I work from 9", "I usually start at 8" (but not "should I start?"),
+    r"((^|[.!,;:]\s*|\band\s+)i (usually |normally |only |mostly |prefer to |like to )?"
+    r"(work|study|start|finish|stop)\b|"
+    r"\bi can (only )?(focus|concentrate|work|study)\b|"
+    r"\bmy (working |work |study )?(hours|days|focus|breaks?)\b|"
+    r"\bi (need|like|want|prefer) (a |\d+[- ]?min\w* )?breaks?\b|"
+    r"\bremember (that|this|my|i)\b|\bforget (that|about|the|my)\b)",
+    re.IGNORECASE,
+)
+_QUESTION_START = re.compile(
+    r"^\s*(what|which|when|where|why|how|who|should|can|could|do|does|is|are|will|would)\b",
+    re.IGNORECASE,
+)
+
+
+def is_preference_statement(text):
+    """A statement about how the user works, or a remember/forget request.
+    Questions never count: "What should I start with?" isn't a preference."""
+    text = (text or "").strip()
+    if text.endswith("?") or _QUESTION_START.search(text):
+        return bool(re.search(r"\b(remember|forget)\b", text, re.IGNORECASE)) and not text.endswith("?")
+    return bool(_PREFERENCE_STATEMENT.search(text))
+
+
+def _tool_for(question):
+    if is_preference_statement(question):
+        return "update_memory"
+    if _PLAN_REQUEST.search(question):
+        return "create_timeline"
+    if _START_REQUEST.search(question):
+        return "recommend_task"
+    return "list_tasks"
+# An answer that says something was changed.
+_CLAIMS_CHANGE = re.compile(
+    r"\b(added|marked|completed|deleted|removed|updated|changed|moved|rescheduled|"
+    r"renamed|saved|noted|remembered|forgot(ten)?|set)\b",
+    re.IGNORECASE,
+)
+NO_TOOL_NUDGE = (
+    "You answered without calling a tool, so your answer may be out of date or "
+    "made up. Call {tool} now, then reply to my message (not just with a list) "
+    "using its result."
+)
+MEMORY_NUDGE = (
+    "I told you how I like to work (or asked you to remember/forget something), "
+    "but you didn't save it. Call update_memory now with what I said."
+)
+FALSE_CLAIM_NUDGE = (
+    "Nothing was changed: you didn't call a tool that changes data. If I asked "
+    "for a change, call {tool} now (call list_tasks first if you need the task's "
+    "ID and title). Otherwise answer without saying anything was changed."
+)
+_CHANGE_TOOL_WORDS = [
+    (re.compile(r"\b(mark|done|complete|completed|finish(ed)?|tick)\b", re.I), "complete_task"),
+    (re.compile(r"\b(delete|remove|drop)\b", re.I), "delete_task"),
+    (re.compile(r"\b(add|create|new)\b", re.I), "add_task"),
+    (re.compile(r"\b(estimate|how long)\b", re.I), "estimate_task"),
+]
+
+
+def _change_tool_for(question):
+    if is_preference_statement(question):
+        return "update_memory"
+    for pattern, tool in _CHANGE_TOOL_WORDS:
+        if pattern.search(question):
+            return tool
+    return "update_task"
+NOT_CHANGED = (
+    "Sorry, I couldn't make that change this time, so nothing was changed. "
+    "Please try again, or change it directly in the task list."
+)
+
+# "due Friday at 17:00" in the user's own words: Python works out the date
+# (small models often get weekday arithmetic wrong).
+_DEADLINE_PHRASE = re.compile(
+    r"\b(today|tonight|tomorrow|(?:next\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+    r"in\s+\d{1,3}\s+days?)\b"
+    r"(?:\s+(?:at|by|before|around)?\s*(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?))?",
+    re.IGNORECASE,
+)
+
+
+def deadline_from_request(question, now):
+    """The one deadline phrase in the user's message, as a parsed date, or None
+    (no phrase, several phrases, or one Daybook can't parse)."""
+    matches = list(_DEADLINE_PHRASE.finditer(question or ""))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    phrase = match.group(1) + (f" {match.group(2)}" if match.group(2) else "")
+    if match.group(2) and not re.search(r"[:.]|am|pm", match.group(2), re.IGNORECASE):
+        return None  # "Friday 5" is ambiguous; let the model's value stand
+    try:
+        return planner.parse_deadline(phrase, now)
+    except ValueError:
+        return None
+
+
+_WEEK_WORDS = re.compile(r"\b(week|7 days|next days|coming days)\b", re.IGNORECASE)
+_DAY_WORDS = re.compile(r"\b(day|today|tonight|this (morning|afternoon|evening))\b", re.IGNORECASE)
+
+
+_DURATION_WORDS = re.compile(
+    r"\b\d+(\.\d+)?\s*(m|min|mins|minutes?|h|hr|hrs|hours?)\b|\b(an?|half an?) (hour|minute)s?\b",
+    re.IGNORECASE,
+)
+
+
+# Which words must be in the user's message for each preference to be saved:
+# small models fill in fields the user never mentioned (e.g. a "10-min break").
+_MEMORY_FIELD_WORDS = {
+    "day_start": r"\d|morning|noon",
+    "day_end": r"\d|evening|night|noon",
+    "work_days": r"day|week|mon|tue|wed|thu|fri|sat|sun",
+    "focus_minutes": r"focus|concentrat|block|at a time|in one go|stretch",
+    "break_minutes": r"break|pause|rest",
+    "remember": r"remember|note that|don'?t forget",
+    "forget": r"forget|remove|delete",
+}
+
+
+_CLOCK = r"(\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm|h)?)"
+_HOURS_PHRASE = re.compile(
+    rf"\b(?:from|between)?\s*{_CLOCK}\s*(?:to|till|until|and|-|–)\s*{_CLOCK}", re.IGNORECASE)
+_FOCUS_PHRASE = re.compile(
+    r"\b(?:focus|concentrate|work|study)\w*\s+(?:for\s+)?(?:about\s+|around\s+)?"
+    r"(\d{1,3}|an?|one|two)\s*(min\w*|hours?|h)\b", re.IGNORECASE)
+_BREAK_PHRASE = re.compile(r"\b(\d{1,3})[- ]?min\w*\s+breaks?\b|\bbreaks? of (\d{1,3})\s*min", re.IGNORECASE)
+
+
+def preferences_from_text(text):
+    """Preferences stated plainly in the user's words ("from 9 to 17", "focus
+    for 60 minutes", "10-minute breaks"). Python reads these itself: small
+    models often drop or change one of them."""
+    found = {}
+    match = _HOURS_PHRASE.search(text or "")
+    if match:
+        try:
+            start, end = memory.parse_clock(match.group(1)), memory.parse_clock(match.group(2))
+            if start < end:
+                found.update(day_start=start, day_end=end)
+        except ValueError:
+            pass
+    match = _FOCUS_PHRASE.search(text or "")
+    if match:
+        amount = {"a": 1, "an": 1, "one": 1, "two": 2}.get(match.group(1).lower())
+        amount = amount if amount is not None else int(match.group(1))
+        found["focus_minutes"] = amount * 60 if match.group(2).lower().startswith("h") else amount
+    match = _BREAK_PHRASE.search(text or "")
+    if match:
+        found["break_minutes"] = int(match.group(1) or match.group(2))
+    days = _days_from_text(text or "")
+    if days:
+        found["work_days"] = days
+    return found
+
+
+def _fix_memory_args(arguments, question):
+    kept = {
+        key: value for key, value in arguments.items()
+        if key not in _MEMORY_FIELD_WORDS
+        or re.search(_MEMORY_FIELD_WORDS[key], question or "", re.IGNORECASE)
+    }
+    return {**kept, **preferences_from_text(question)}  # the user's words win
+
+
+def _fix_deadline(name, arguments, question, now):
+    """Use the user's own words where the model often gets it wrong: the
+    deadline ("Friday 17:00"), the timeline scope ("plan my DAY"), and time
+    estimates (only the user's: otherwise the AI estimator decides)."""
+    arguments = _as_dict(arguments)
+    if name == "update_memory":
+        return _fix_memory_args(arguments, question)
+    if name in ("add_task", "update_task") and arguments.get("estimated_minutes") \
+            and not _DURATION_WORDS.search(question or ""):
+        # The model guessed a duration the user never gave. Saving it would mark
+        # it as the user's own estimate and block the AI estimate.
+        arguments = {k: v for k, v in arguments.items() if k != "estimated_minutes"}
+    if name == "create_timeline":
+        if _WEEK_WORDS.search(question or ""):
+            return {**arguments, "scope": "week"}
+        if _DAY_WORDS.search(question or ""):
+            return {**arguments, "scope": "today"}
+        return arguments
+    if name in ("add_task", "update_task") and arguments.get("deadline"):
+        parsed = deadline_from_request(question, now)
+        if parsed:
+            arguments = {**arguments, "deadline": parsed}
+    return arguments
+
 
 NUDGE = (
     "You described a tool call but didn't make it. Call the tool now using the "
@@ -733,9 +1106,10 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     """
     now = now or datetime.now()
     model = model or MODEL
-    messages = [{"role": "system", "content": build_system_prompt(now, db_path, summarize_history(history))}]
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += trim_history(history)
-    messages.append({"role": "user", "content": question.strip()})
+    context = build_context(now, db_path, summarize_history(history))
+    messages.append({"role": "user", "content": f"{context}\n\n[User's message]\n{question.strip()}"})
     # What the user said (plus the recent conversation, for "delete it"):
     # changing tools may only touch tasks mentioned here.
     request_text = " ".join([m["content"] for m in trim_history(history)] + [question])
@@ -745,6 +1119,12 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
         answered = False
         used_tool = False
         nudged = False
+        claim_checked = False
+        changed = False  # did a changing tool succeed in this turn?
+        wants_change = bool(_CHANGE_REQUEST.search(question) or _PREFERENCE_CUE.search(question))
+        wants_memory = is_preference_statement(question)
+        called = set()
+        memory_nudged = False
         for _ in range(MAX_TOOL_ROUNDS):
             content, tool_calls = "", []
             for event in _stream_round(client, model, messages, use_tools=True):
@@ -763,6 +1143,40 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user", "content": NUDGE})
                 continue
+            if not tool_calls and wants_memory and "update_memory" not in called and not memory_nudged:
+                # A clear preference statement ("I work from 9 to 5") that wasn't saved.
+                memory_nudged = True
+                answered = False
+                yield {"type": "reset"}
+                yield {"type": "status", "text": "Saving your preferences…"}
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": MEMORY_NUDGE})
+                continue
+            if not tool_calls and not used_tool and not nudged and _NEEDS_DATA.search(question):
+                # Answered a task/plan question without looking anything up: it
+                # copied an earlier answer or guessed. Hide it and make it look.
+                nudged = True
+                answered = False
+                tool = _tool_for(question)
+                yield {"type": "reset"}
+                yield {"type": "status", "text": "Checking your planner…"}
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": NO_TOOL_NUDGE.format(tool=tool)})
+                continue
+            if not tool_calls and wants_change and not changed and _CLAIMS_CHANGE.search(content):
+                # It says it changed something, but no change succeeded.
+                yield {"type": "reset"}
+                if not claim_checked:
+                    claim_checked = True
+                    answered = False
+                    yield {"type": "status", "text": "Double-checking…"}
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": FALSE_CLAIM_NUDGE.format(
+                        tool=_change_tool_for(question))})
+                    continue
+                yield {"type": "token", "text": NOT_CHANGED}
+                yield {"type": "done"}
+                return
             if not tool_calls:
                 if not answered:
                     yield {"type": "token", "text": "Sorry, I couldn't come up with an answer. Please try asking differently."}
@@ -779,12 +1193,32 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
                 }
             )
             used_tool = True
+            results = []
             for call in tool_calls:
+                called.add(call["name"])
                 yield {"type": "status", "text": TOOL_STATUS.get(call["name"], "Working…")}
-                result = execute_tool(call["name"], call["arguments"], db_path, now, request_text)
+                arguments = _fix_deadline(call["name"], call["arguments"], question, now)
+                if call["name"] == "update_memory" and not is_preference_statement(question):
+                    # Only this message counts: a question like "What should I
+                    # start with?" must never change the user's preferences.
+                    result = ("Error: the user's message doesn't state a preference or ask "
+                              "you to remember anything, so nothing was saved. Answer their "
+                              "message instead.")
+                else:
+                    result = execute_tool(call["name"], arguments, db_path, now, request_text)
                 if call["name"] in CHANGING_TOOLS and not result.startswith("Error"):
+                    changed = True
                     yield {"type": "tasks_changed"}
+                results.append((call["name"], result))
                 messages.append({"role": "tool", "content": result, "tool_name": call["name"]})
+            if all(name in CHANGING_TOOLS and not result.startswith("Error") for name, result in results):
+                # Every call changed something and succeeded: the tool's own
+                # confirmation is exact, so show it instead of letting the model
+                # rephrase it (small models add made-up details). Saves a round too.
+                yield {"type": "reset"}
+                yield {"type": "token", "text": "\n".join(_confirmation(name, result) for name, result in results)}
+                yield {"type": "done"}
+                return
 
         # Too many tool rounds: ask for a final answer without tools.
         messages.append(
@@ -817,6 +1251,19 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
     except Exception as error:  # never crash the demo
         print("Agent failed:", repr(error))
         yield {"type": "error", "text": "Something went wrong while answering. Please try again."}
+
+
+def _confirmation(name, result):
+    """Friendlier wording of a changing tool's result for the user."""
+    text = result.strip()
+    if name == "add_task" and text.startswith("Added task "):
+        text = "Added " + text[len("Added task "):]
+    elif name == "update_task" and text.startswith("Updated task "):
+        text = "Updated " + text[len("Updated task "):]
+    elif name == "estimate_task" and text.startswith("Estimated task "):
+        text = "New estimate for " + text[len("Estimated task "):]
+    text = re.sub(r" \[priority (\w+), score (\d+)(?:: [^\]]*)?\]", r" (priority \1)", text)
+    return text if text.endswith((".", "!", "?")) else text + "."
 
 
 def _as_dict(arguments):
