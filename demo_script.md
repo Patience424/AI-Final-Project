@@ -1,6 +1,6 @@
 # Daybook — live demo script
 
-A tested sequence for a ~10-minute live demo. Every chat question below was
+A tested sequence for a 15-minute live demo. Every chat question below was
 rehearsed against `qwen2.5:3b` on a laptop CPU with the demo data; the times
 are what it took there. Follow the order: it is chosen so the model always has
 a short, recent conversation (faster and more reliable).
@@ -47,24 +47,33 @@ a short, recent conversation (faster and more reliable).
 
 ---
 
-## The demo
+## The demo (15 minutes)
 
-| # | Do / say | Expected result | Time |
-|---|----------|-----------------|------|
-| 1 | **Intro (30 s)**: "Daybook is a local planning assistant. The AI runs on this laptop with Ollama, model qwen2.5:3b — no cloud, my data stays here." Point at the task list, the ★ *Start here* task and the week view. | — | — |
-| 2 | Click the suggestion **What should I start with?** | Recommends **#2 Pay phone bill**: overdue, quick (15 min), high priority. | ~30 s |
-| 3 | While it answers: hover the **High · 92** chip on *Pay phone bill*. "The AI doesn't decide the priority: Python computes a score from deadline, effort and importance, and every point is listed." | Tooltip: *overdue +60, importance 4/5 +22, quick win +10*. | — |
-| 4 | Click **Plan my day** | A time-blocked list for today: phone bill first, tasks around the AI lecture, the 4-hour login bug split into 90-min focus blocks with breaks. | ~60 s |
-| 5 | While it answers, scroll to **Your week**: "The same plan, visually. Big tasks are split, calendar events are blocked, and Daybook warns when something can't be finished in time" (warnings above the grid). Drag a task block to show it can be moved (pins it), and back. | Same times in the chat and the grid. | — |
-| 6 | Type: `Add a task: write a 10-page literature review, due Friday at 17:00` | **Added #19 Write 10-page literature review: due tomorrow at 17:00.** "Python parsed 'Friday' itself — small models get weekdays wrong." In the list it shows *AI is estimating…* | ~15 s |
-| 7 | While the estimate runs (~1 min): click **🔔 Reminders** → **Send test notification**. "Reminders go out 24 h and 2 h before a deadline and when overdue, as Windows notifications, never twice." | Windows pop-up bottom right. | — |
-| 8 | Back to the new task: the estimate appears (several hours, **importance 4/5**; in rehearsals 4–12 h). Click its title to open it: show the AI's reason and the priority breakdown, and that you can override time, importance and priority. Close. | Dialog shows *AI: "…"* and the score reasons. | ~60 s after step 6 |
-| 9 | Click **New chat**, then type: `I work from 9 to 17 on weekdays and can focus for 60 minutes at a time` | **Saved preferences: works 09:00–17:00, Monday to Friday; focus blocks of 60 min with 15-min breaks.** The week view re-plans: Saturday/Sunday become *day off*, blocks are max 1 h. Open **⚙ Preferences** to show it's stored. | ~40 s |
-| 10 | Type: `Mark the phone bill as done` | **Marked task #2 'Pay phone bill' as done.** It disappears from the open tasks; ★ *Start here* moves to the next task. | ~20 s |
-| 11 | **Robustness (optional, 1 min)**: "It must never crash." Right-click the Ollama tray icon → **Quit Ollama**. Ask anything. | A friendly message: *Can't reach Ollama. Start the Ollama app and try again.* The task list and week view keep working. Start Ollama again from the Start menu. | instant |
-| 12 | **Wrap-up**: model comparison (`model_comparison.md`: why qwen2.5:3b), the guards (see below), tests (`python -m pytest`). | — | — |
+The clock starts after the warm-up above. Times in the last column are how
+long the model took in rehearsal; talk through them.
 
-Total: about 8–10 minutes including talking.
+| Clock | # | Do / say | Expected result | Model time |
+|-------|---|----------|-----------------|------------|
+| 0:00 | 1 | **Intro**: "Daybook is a local planning assistant. The AI runs on this laptop with Ollama, model qwen2.5:3b. No cloud, my data stays here. It manages tasks, plans my week around my calendar and working hours, and tells me what to start with." | — | — |
+| 1:00 | 2 | **Tour, no AI**: the task list sorted by priority, ★ *Start here*, and the week view (tasks time-blocked around the AI lecture). Hover the **High · 92** chip on *Pay phone bill*: "The AI doesn't decide the priority. Python computes a score from deadline, effort and importance, and every point is listed." Drag a task block to another time: "I can move anything by hand; if I drop it past its deadline, the deadline in the list moves along." | Tooltip: *overdue +60, importance 4/5 +22, quick win +10*. Toast after the drag. | — |
+| 2:30 | 3 | Click the suggestion **What should I start with?** While it thinks, point at the status line: "That's the agent calling its `recommend_task` tool." | Recommends **#2 Pay phone bill**: overdue, quick (15 min), high priority. | ~30 s |
+| 4:00 | 4 | Click **Plan my day**. While it answers, scroll to **Your week**: "The same plan, visually. Big tasks are split into focus blocks with breaks, calendar events are blocked, and it warns when something can't be finished in time." | Time-blocked list for today: phone bill first, tasks around the lecture, the 4-hour login bug split into 90-min blocks. Same times as the grid. | ~60 s |
+| 6:00 | 5 | Type: `Add a task: write a 10-page literature review, due Friday at 17:00` — "Python parses 'Friday' itself; small models get weekdays wrong." | **Added #19 Write 10-page literature review: due tomorrow at 17:00.** The list shows *AI is estimating…* | ~15 s |
+| 6:30 | 6 | While the estimate runs: **🔔 Reminders** → **Send test notification**. "Reminders go out 24 h and 2 h before a deadline and when overdue, never twice." | Windows pop-up bottom right. | — |
+| 7:30 | 7 | The estimate appears. Click the new task's title: show the AI's reason, the priority breakdown, and that time, importance and priority can all be overridden. "The model returns JSON that Python validates; if the model fails, a keyword guess is used, so a task never stays without an estimate." Close. | Dialog shows *AI: "…"* and the score reasons. | ~60 s after step 5 |
+| 8:30 | 8 | Click **New chat**, then type: `I work from 9 to 17 on weekdays and can focus for 60 minutes at a time`. Open **⚙ Preferences** to show it's stored. | **Saved preferences: works 09:00–17:00, Monday to Friday; focus blocks of 60 min…** Weekend becomes *day off*, blocks are max 1 h. | ~45 s |
+| 10:00 | 9 | Type: `Mark the phone bill as done` | **Marked task #2 'Pay phone bill' as done.** ★ *Start here* moves to the next task. | ~20 s |
+| 10:45 | 10 | **Robustness**: "It must never crash." Right-click the Ollama tray icon → **Quit Ollama**, then ask anything. Start Ollama again afterwards. Do this last: the next answer after a restart is slow. | *Can't reach Ollama. Start the Ollama app and try again.* Task list and week keep working. | instant |
+| 11:45 | 11 | **How it works** (pick from the next section): (a) the agent: 10 tools, every argument validated in Python, errors go back to the model; (b) **the rehearsal story**: the model once said "the phone bill has been marked as done" without changing anything — now a change is only shown when a tool really made it, and dates/hours/durations come from Python; (c) `model_comparison.md` (why qwen2.5:3b) and run `python -m pytest` live (all pass in ~10 s). | — | — |
+| 14:00 | 12 | **Buffer / questions.** If something was slow earlier, this minute absorbs it. | — | — |
+
+**Rules on the day**
+
+- Ask only the rehearsed questions above, in this order.
+- If an answer is odd: "small local models aren't perfect — that's why the important parts are checked in Python", click **New chat**, ask again.
+- If the model fails to change something, do it in the task list. The app never depends on the model for that.
+- Running late? Skip step 6 (notification) and shorten step 11 to the rehearsal story.
+- Extras only if there's time left (less rehearsed): `Add “call the bank” for tomorrow at 10am` (pins it at 10:00 in the week).
 
 ---
 
