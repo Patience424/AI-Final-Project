@@ -379,6 +379,30 @@ class GuardTests(MemoryTestCase):
         self.assertEqual((blocks[0]["start_at"], blocks[0]["pinned"]), ("2026-12-17T10:00", True))
         self.assertEqual(plan["warnings"], [])  # starting at the deadline isn't "late"
 
+    def test_instruction_answered_with_another_tool_is_redone(self):
+        import planner
+
+        timeline = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="create_timeline", arguments={"scope": "week"}))]))
+        add = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "Hospital", "deadline": "friday 11pm"}))]))
+        answer, client, _ = self.run_agent(
+            "Add Hospital for friday 11pm",
+            [timeline], [_chunk("Here is your planned week.")], [add])
+        self.assertTrue(answer.startswith("Added #1 Hospital: due in 2 days"), answer)
+        self.assertIn("planned in your week at 23:00 on Fri 18 Dec", answer)
+        sent = [m["content"] for m in client.calls[-1]["messages"]]
+        self.assertIn(agent.NOT_DONE_NUDGE.format(tool="add_task"), sent)
+
+    def test_instruction_never_done_says_so(self):
+        import planner
+
+        answer, _, _ = self.run_agent(
+            "Add Hospital for friday 11pm", [_chunk("Here is your planned week.")], [_chunk("Sure.")])
+        self.assertEqual(answer, agent.NOT_DONE)
+        self.assertEqual(planner.list_tasks(self.db), [])
+
     def test_deadline_phrases(self):
         cases = {
             "due Friday at 17:00": "2026-12-18T17:00",

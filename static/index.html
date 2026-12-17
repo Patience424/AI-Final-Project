@@ -883,6 +883,11 @@
           const endDay = event.end_at.slice(0, 10);
           last = Math.max(last, endDay !== day.date ? 24 : Math.ceil(minutesOfDay(event.end_at) / 60));
         }
+        // Tasks pinned outside working hours (e.g. 23:00) must stay visible too.
+        for (const block of day.blocks) {
+          first = Math.min(first, Math.floor(minutesOfDay(block.start_at) / 60));
+          last = Math.max(last, block.end_at.slice(0, 10) !== day.date ? 24 : Math.ceil(minutesOfDay(block.end_at) / 60));
+        }
       }
       first = Math.max(0, first);
       last = Math.min(24, last);
@@ -978,7 +983,9 @@
           items.push({ kind: "event", data: event, start, end: Math.max(end, start + 15) });
         }
         for (const block of day.blocks) {
-          items.push({ kind: "task", data: block, start: minutesOfDay(block.start_at), end: minutesOfDay(block.end_at) });
+          // A block that ends at midnight ends at 24:00 of this day, not 00:00.
+          const blockEnd = block.end_at.slice(0, 10) !== day.date ? 24 * 60 : minutesOfDay(block.end_at);
+          items.push({ kind: "task", data: block, start: minutesOfDay(block.start_at), end: blockEnd });
         }
         for (const item of layoutLanes(items)) {
           const el = document.createElement("div");

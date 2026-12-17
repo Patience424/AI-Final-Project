@@ -917,6 +917,21 @@ FALSE_CLAIM_NUDGE = (
     "for a change, call {tool} now (call list_tasks first if you need the task's "
     "ID and title). Otherwise answer without saying anything was changed."
 )
+# A clear instruction to change something ("Add …", "Please delete …").
+_IMPERATIVE_CHANGE = re.compile(
+    r"^\s*(please\s+|can you\s+|could you\s+|pls\s+)?(add|create|put|delete|remove|mark|complete|"
+    r"tick off|finish|move|reschedule|postpone|rename|change|update|estimate)\b",
+    re.IGNORECASE,
+)
+NOT_DONE_NUDGE = (
+    "You haven't done what I asked: no change was made. Call {tool} now with the "
+    "details from my message (call list_tasks first if you need a task's ID)."
+)
+NOT_DONE = (
+    "Sorry, I couldn't make that change this time, so nothing was changed. "
+    "Please try again (a new chat often helps), or change it directly in the task list."
+)
+
 _CHANGE_TOOL_WORDS = [
     (re.compile(r"\b(mark|done|complete|completed|finish(ed)?|tick)\b", re.I), "complete_task"),
     (re.compile(r"\b(delete|remove|drop)\b", re.I), "delete_task"),
@@ -932,10 +947,7 @@ def _change_tool_for(question):
         if pattern.search(question):
             return tool
     return "update_task"
-NOT_CHANGED = (
-    "Sorry, I couldn't make that change this time, so nothing was changed. "
-    "Please try again, or change it directly in the task list."
-)
+NOT_CHANGED = NOT_DONE  # same honest message, whichever guard catches it
 
 # "due Friday at 17:00" in the user's own words: Python works out the date
 # (small models often get weekday arithmetic wrong).
@@ -1155,6 +1167,8 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
         wants_memory = is_preference_statement(question)
         called = set()
         memory_nudged = False
+        instructed = bool(_IMPERATIVE_CHANGE.search(question)) and not is_preference_statement(question)
+        instruction_nudged = False
         for _ in range(MAX_TOOL_ROUNDS):
             content, tool_calls = "", []
             for event in _stream_round(client, model, messages, use_tools=True):
@@ -1173,6 +1187,21 @@ def run_agent(question, history=None, db_path=DEFAULT_DB_PATH, now=None, model=N
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user", "content": NUDGE})
                 continue
+            if not tool_calls and instructed and not (called & CHANGING_TOOLS):
+                # "Add Hospital for Friday 11pm" answered with something else (e.g.
+                # a timeline): the change was never even attempted.
+                yield {"type": "reset"}
+                if not instruction_nudged:
+                    instruction_nudged = True
+                    answered = False
+                    yield {"type": "status", "text": "Double-checking…"}
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": NOT_DONE_NUDGE.format(
+                        tool=_change_tool_for(question))})
+                    continue
+                yield {"type": "token", "text": NOT_DONE}
+                yield {"type": "done"}
+                return
             if not tool_calls and wants_memory and "update_memory" not in called and not memory_nudged:
                 # A clear preference statement ("I work from 9 to 5") that wasn't saved.
                 memory_nudged = True
