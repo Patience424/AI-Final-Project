@@ -104,6 +104,7 @@ Total: about 8–10 minutes including talking.
 | Problem | What to do |
 |---------|------------|
 | An answer takes more than ~2 minutes | Keep talking about the UI (week view, priority tooltip, preferences). The first answer after a restart is the slow one — that's why you warm up. |
+| You want to ask an extra, broad question ("What do I need to do today?") | Click **New chat** first. Late in a long conversation the model called four tools in a row for it and took ~4 minutes (rehearsal); in a fresh chat it takes ~1.5 minutes. |
 | The answer is odd or off-topic | Say "small local models aren't perfect — that's why the important parts are guarded in Python", click **New chat** and ask again. Short conversations work best. |
 | "Can't reach Ollama" when you didn't plan it | Start Ollama from the Start menu, wait ~10 s, ask again (the first answer will be slow). |
 | The model refuses or fails to change something | It will say nothing was changed. Do it in the UI instead (tick the checkbox, click a task to edit) — that's a feature: the UI never depends on the model. |
