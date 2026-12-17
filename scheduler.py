@@ -166,7 +166,9 @@ def build_week_plan(db_path=DEFAULT_DB_PATH, now=None, days=PLAN_DAYS, profile=N
         overdue = bool(due and due < now)
         day["free"] = _subtract(day["free"], pin, end + pause)
         day["blocks"].append(_block(task, pin, end, 1, 1, overdue, pinned=True))
-        if due and not overdue and end > due:
+        # A task pinned to start exactly at its deadline ("call the bank at 10")
+        # is an appointment, not late work.
+        if due and not overdue and end > due and pin != due:
             warnings.append({
                 "task_id": task["id"], "title": task["title"],
                 "message": f"is planned to finish after its deadline ({planner.describe_deadline(task['due_at'], now)})",

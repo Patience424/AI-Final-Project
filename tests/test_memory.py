@@ -269,7 +269,7 @@ class GuardTests(MemoryTestCase):
             SimpleNamespace(function=SimpleNamespace(
                 name="add_task", arguments={"title": "Call mum", "deadline": "tomorrow 18:00"}))]))
         answer, client, _ = self.run_agent("Add call mum for tomorrow at 6pm", [call])
-        self.assertEqual(answer, "Added #1 Call mum: due tomorrow at 18:00.")
+        self.assertEqual(answer, "Added #1 Call mum: due tomorrow at 18:00, planned in your week at 18:00 on Thu 17 Dec.")
         self.assertEqual(len(client.calls), 1)  # no extra model round
 
     def test_estimate_invented_by_the_model_is_dropped(self):
@@ -354,6 +354,30 @@ class GuardTests(MemoryTestCase):
                 name="update_memory", arguments={"work_days": ["Monday", "Friday"]}))]))
         self.run_agent("What should I start with?", [save], [_chunk("Start with the bill.")])
         self.assertEqual(memory.get_profile(self.db), memory.DEFAULT_PROFILE)
+
+    def test_planned_time_vs_deadline(self):
+        self.assertEqual(agent.planned_time_from_request("Add “call the bank” for tomorrow at 10am", NOW),
+                         "2026-12-17T10:00")
+        self.assertEqual(agent.planned_time_from_request("call mum on Friday at 18:00", NOW), "2026-12-18T18:00")
+        for text in ("Add a review due Friday at 17:00", "Finish it by tomorrow at 6pm",
+                     "Add laundry for tomorrow", "Report before Friday at 9am"):
+            self.assertIsNone(agent.planned_time_from_request(text, NOW), text)
+
+    def test_task_with_a_time_to_do_it_is_pinned_there(self):
+        import planner
+        import scheduler
+
+        call = SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(
+                name="add_task", arguments={"title": "call the bank", "deadline": "tomorrow 10:00"}))]))
+        answer, _, _ = self.run_agent("Add “call the bank” for tomorrow at 10am", [call])
+        self.assertIn("planned in your week at 10:00 on Thu 17 Dec", answer)
+        task = planner.list_tasks(self.db)[0]
+        self.assertEqual((task["due_at"], task["planned_at"]), ("2026-12-17T10:00", "2026-12-17T10:00"))
+        plan = scheduler.build_week_plan(self.db, NOW)
+        blocks = [b for day in plan["days"] for b in day["blocks"]]
+        self.assertEqual((blocks[0]["start_at"], blocks[0]["pinned"]), ("2026-12-17T10:00", True))
+        self.assertEqual(plan["warnings"], [])  # starting at the deadline isn't "late"
 
     def test_deadline_phrases(self):
         cases = {

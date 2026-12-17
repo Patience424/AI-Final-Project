@@ -468,6 +468,11 @@ def tool_add_task(arguments, db_path, now, request_text=None):
         title, due_at, db_path, estimated_minutes=arguments.get("estimated_minutes")
     )
     line = f"Added task {_task_line(task, now, with_priority=False)}"
+    planned_at = arguments.get("_planned_at")  # set by Python from the user's words
+    if planned_at:
+        task = planner.update_task(task["id"], planned_at=planned_at, db_path=db_path)
+        planned = planner._local_naive(planned_at)
+        line += f", planned in your week at {planned:%H:%M} on {planned:%a %d %b}"
     if priority.queue_estimate(task["id"]):
         line += ". Daybook is estimating its effort and priority in the background."
     return line
@@ -958,6 +963,25 @@ def deadline_from_request(question, now):
         return None
 
 
+_DEADLINE_WORDS = re.compile(
+    r"\b(due|by|before|until|till|deadline|no later than|latest)\s*(on\s+|at\s+)?$", re.IGNORECASE)
+
+
+def planned_time_from_request(question, now):
+    """'call the bank tomorrow at 10am' means DO it at 10am: returns that time
+    to pin the task there. None for deadlines ('due/by Friday at 17:00') or
+    when no exact time is given."""
+    matches = list(_DEADLINE_PHRASE.finditer(question or ""))
+    if len(matches) != 1 or not matches[0].group(2):
+        return None
+    match = matches[0]
+    if _DEADLINE_WORDS.search(question[: match.start()].rstrip()[-25:] + " "):
+        return None
+    if _DEADLINE_WORDS.search(question[: match.start()]):
+        return None
+    return deadline_from_request(question, now)
+
+
 _WEEK_WORDS = re.compile(r"\b(week|7 days|next days|coming days)\b", re.IGNORECASE)
 _DAY_WORDS = re.compile(r"\b(day|today|tonight|this (morning|afternoon|evening))\b", re.IGNORECASE)
 
@@ -1033,6 +1057,12 @@ def _fix_deadline(name, arguments, question, now):
     arguments = _as_dict(arguments)
     if name == "update_memory":
         return _fix_memory_args(arguments, question)
+    if name == "add_task":
+        planned = planned_time_from_request(question, now)
+        if planned:
+            # The user gave the time to do it: plan it there (and treat that
+            # time as the deadline too, so reminders still work).
+            arguments = {**arguments, "deadline": planned, "_planned_at": planned}
     if name in ("add_task", "update_task") and arguments.get("estimated_minutes") \
             and not _DURATION_WORDS.search(question or ""):
         # The model guessed a duration the user never gave. Saving it would mark
