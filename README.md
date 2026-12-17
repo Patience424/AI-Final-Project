@@ -18,6 +18,9 @@ tool calls; everything runs and stays on your own computer.
 - **Week timeline**: tasks are time-blocked around calendar events within your
   working hours, split into focus blocks, ordered by priority, with warnings
   when something can't be finished in time. Drag, resize and click to edit.
+  Moving a task updates its deadline when needed: an appointment (deadline =
+  planned time) moves with its block, and a task dropped after its deadline
+  gets the deadline moved to the block's end. Moving work earlier keeps the deadline.
 - **Deadline reminders** 24 h and 2 h before and when overdue, as Windows
   notifications (console fallback), never duplicated.
 - **Memory**: working hours, work days, focus/break length and remembered

@@ -1100,6 +1100,29 @@
       return `${date}T${clock(minutes)}`;
     }
 
+    // When a task is moved in the week, its deadline follows:
+    // - a task whose deadline is the same as its planned time (an appointment,
+    //   such as "call the bank at 10am") moves its deadline with it;
+    // - any task dropped so that it would end after its deadline gets the
+    //   deadline moved to the end of the block, so it is never planned late.
+    // Moving work earlier than a deadline leaves the deadline alone.
+    function deadlineAfterMove(d, date, startMin, length, mode) {
+      if (!d.due_at) return null;
+      const due = new Date(d.due_at);
+      if (Number.isNaN(due.getTime())) return null;
+      const newStart = new Date(`${date}T00:00`);
+      newStart.setMinutes(startMin);
+      // A moved task is pinned as a whole, so count its full length.
+      const minutes = mode === "move" ? Math.max(length, d.estimated_minutes || 0) : length;
+      const newEnd = new Date(newStart.getTime() + minutes * 60000);
+      const stamp = (t) => `${t.toLocaleDateString("en-CA")}T${clock(t.getHours() * 60 + t.getMinutes())}`;
+      const oldPlanned = d.planned_at ? new Date(d.planned_at) : null;
+      if (mode === "move" && oldPlanned && oldPlanned.getTime() === due.getTime()) {
+        return newStart.getTime() === due.getTime() ? null : stamp(newStart);
+      }
+      return newEnd > due ? stamp(newEnd) : null;
+    }
+
     function startDrag(event, el, item, mode) {
       if (event.button !== 0) return;
       event.preventDefault();
@@ -1185,8 +1208,12 @@
                 estimated_minutes: Math.max(SNAP, (d.estimated_minutes || 60) + length - (item.end - item.start)),
                 ...(d.pinned ? {} : { planned_at: localStamp(date, startMin) }),
               };
+          const newDue = deadlineAfterMove(d, date, startMin, length, mode);
+          if (newDue) body.due_at = newDue;
           await api(`/api/tasks/${d.task_id}`, { method: "PATCH", body: JSON.stringify(body) });
-          showToast(mode === "move" ? `“${d.title}” pinned to ${clock(startMin)}.` : `“${d.title}” now takes ${formatMinutes(body.estimated_minutes)}.`);
+          let message = mode === "move" ? `“${d.title}” pinned to ${clock(startMin)}.` : `“${d.title}” now takes ${formatMinutes(body.estimated_minutes)}.`;
+          if (newDue) message += ` Deadline moved to ${dueLabel(newDue).text}.`;
+          showToast(message);
         } else {
           const endDate = new Date(`${date}T00:00`);
           endDate.setMinutes(startMin + length);
