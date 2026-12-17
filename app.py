@@ -384,6 +384,20 @@ class PlannerHandler(BaseHTTPRequestHandler):
 DEMO_DB_PATH = DEFAULT_DB_PATH.parent / "demo" / "tasks.sqlite3"
 
 
+class DaybookServer(ThreadingHTTPServer):
+    # Python's default (SO_REUSEADDR) lets a second copy on Windows share port
+    # 8000 with one that is already running: requests then reach either copy.
+    # Refuse instead, so only one Daybook runs at a time.
+    allow_reuse_address = False
+
+    def server_bind(self):
+        import socket
+
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def reset_demo_database(db_path=DEMO_DB_PATH):
     """A fresh copy of the sample data, so every demo starts the same way.
     It lives in its own folder: no calendar credentials there, so your own
@@ -406,12 +420,19 @@ def main(argv=None):
         help="use a separate demo database, reset with sample data on every start",
     )
     args = parser.parse_args(argv)
+    # Claim the port first: if Daybook is already running, stop here before
+    # touching any data (a second demo start used to reset the running demo).
+    try:
+        server = DaybookServer(("127.0.0.1", 8000), PlannerHandler)
+    except OSError:
+        print("Port 8000 is already in use: Daybook (or another program) is already running.")
+        print("Close the other window (Ctrl+C there) and start Daybook again.")
+        raise SystemExit(1)
     if args.demo:
         PlannerHandler.db_path = reset_demo_database()
         print("DEMO MODE: fresh sample data in data/demo (your own tasks and calendars are not used).")
     else:
         PlannerHandler.db_path = DEFAULT_DB_PATH
-    server = ThreadingHTTPServer(("127.0.0.1", 8000), PlannerHandler)
     reminders = notifications.ReminderThread(PlannerHandler.db_path)
     reminders.start()  # deadline reminders: checks every minute in the background
     priority.start_worker(PlannerHandler.db_path)  # AI effort estimates, one at a time
